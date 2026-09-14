@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>XYZ AI Assistant</title>
+    <!-- Google Fonts Inter & Outfit -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@500;600;700&display=swap" rel="stylesheet">
+    <!-- Font Awesome 6 Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <!-- Highlight.js for Code Syntax Highlighting -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/atom-one-dark.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
+    <!-- Marked.js for Markdown Parsing -->
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="auth.css">
+</head>
+<body>
+    <!-- Background Ambient Glowing Effects -->
+    <div class="ambient-glow glow-top"></div>
+    <div class="ambient-glow glow-bottom"></div>
+
+    <!-- ================================================================
+         AUTH OVERLAY — shown on first load, hidden after login / guest
+         ================================================================ -->
+    <div class="auth-overlay" id="auth-overlay">
+
+        <!-- Landing View -->
+        <div class="auth-view" id="auth-landing">
+            <div class="auth-card">
+                <div class="auth-logo">
+                    <div class="auth-logo-icon"><i class="fa-solid fa-sparkles"></i></div>
+                    <span class="auth-app-name">XYZ AI</span>
+                </div>
+                <h2 class="auth-title">Welcome</h2>
+                <p class="auth-subtitle">Your intelligent AI assistant</p>
+                <div class="auth-btn-group">
+                    <button class="auth-primary-btn" id="auth-goto-login">Login</button>
+                    <button class="auth-secondary-btn" id="auth-goto-signup">Create Account</button>
+                    <div class="auth-divider"><span>or</span></div>
+                    <button class="auth-ghost-btn" id="auth-guest-btn">
+                        <i class="fa-solid fa-user-secret" style="margin-right:6px"></i>Continue as Guest
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Login View -->
+        <div class="auth-view hidden" id="auth-login">
+            <div class="auth-card">
+                <div class="auth-logo">
+                    <div class="auth-logo-icon"><i class="fa-solid fa-sparkles"></i></div>
+                    <span class="auth-app-name">XYZ AI</span>
+                </div>
+                <h2 class="auth-title">Welcome back</h2>
+                <p class="auth-subtitle">Sign in to your account</p>
+                <form class="auth-form" id="login-form" novalidate>
+                    <div class="auth-field">
+                        <label for="login-email">Email</label>
+                        <input type="email" id="login-email" placeholder="you@example.com" autocomplete="email" required>
+                    </div>
+                    <div class="auth-field">
+                        <label for="login-password">Password</label>
+                        <div class="password-input-wrapper">
+                            <input type="password" id="login-password" placeholder="Your password" autocomplete="current-password" required>
+                            <button type="button" class="password-toggle-btn" data-target="login-password" title="Toggle password visibility">
+                                <i class="fa-solid fa-eye"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="auth-error hidden" id="login-error"></div>
+                    <button type="submit" class="auth-primary-btn" id="login-submit-btn">Login</button>
+                </form>
+                <div class="auth-footer-links">
+                    <span>Don't have an account?</span>
+                    <button class="auth-link-btn" id="login-goto-signup">Sign Up</button>
+                </div>
+                <div class="auth-footer-links" style="margin-top:6px">
+                    <button class="auth-link-btn" id="login-goto-guest" style="color:var(--text-muted);font-weight:400">Continue as Guest</button>
+                </div>
+                <button class="auth-back-btn" id="login-back-btn">
+                    <i class="fa-solid fa-arrow-left"></i> Back
+                </button>
+            </div>
+        </div>
+
+        <!-- Signup View -->
+        <div class="auth-view hidden" id="auth-signup">
+            <div class="auth-card">
+                <div class="auth-logo">
+                    <div class="auth-logo-icon"><i class="fa-solid fa-sparkles"></i></div>
+                    <span class="auth-app-name">XYZ AI</span>
+                </div>
+                <h2 class="auth-title">Create account</h2>
+                <p class="auth-subtitle">Join XYZ AI today</p>
+                <form class="auth-form" id="signup-form" novalidate>
+                    <div class="auth-field">
+                        <label for="signup-email">Email</label>
+                        <input type="email" id="signup-email" placeholder="you@example.com" autocomplete="email" required>
+                    </div>
+                    <div class="auth-field">
+                        <label for="signup-password">Password</label>
+                        <div class="password-input-wrapper">
+                            <input type="password" id="signup-password" placeholder="Min. 6 characters" autocomplete="new-password" required>
+                            <button type="button" class="password-toggle-btn" data-target="signup-password" title="Toggle password visibility">
+                                <i class="fa-solid fa-eye"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="auth-field">
+                        <label for="signup-confirm">Confirm Password</label>
+                        <div class="password-input-wrapper">
+                            <input type="password" id="signup-confirm" placeholder="Repeat your password" autocomplete="new-password" required>
+                            <button type="button" class="password-toggle-btn" data-target="signup-confirm" title="Toggle password visibility">
+                                <i class="fa-solid fa-eye"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="auth-error hidden" id="signup-error"></div>
+                    <button type="submit" class="auth-primary-btn" id="signup-submit-btn">Create Account</button>
+                </form>
+                <div class="auth-footer-links">
+                    <span>Already have an account?</span>
+                    <button class="auth-link-btn" id="signup-goto-login">Login</button>
+                </div>
+                <button class="auth-back-btn" id="signup-back-btn">
+                    <i class="fa-solid fa-arrow-left"></i> Back
+                </button>
+            </div>
+        </div>
+
+        <!-- Email Confirmation Required View -->
+        <div class="auth-view hidden" id="auth-confirm-email">
+            <div class="auth-card">
+                <div class="auth-logo">
+                    <div class="auth-logo-icon" style="background:linear-gradient(135deg,#10b981,#059669)">
+                        <i class="fa-solid fa-envelope-circle-check"></i>
+                    </div>
+                </div>
+                <h2 class="auth-title">Check your email</h2>
+                <p class="auth-subtitle" id="confirm-email-msg">
+                    We sent a verification link to your email address.
+                    Please verify your email before logging in.
+                </p>
+                <button class="auth-primary-btn" id="confirm-goto-login" style="margin-top:8px">Back to Login</button>
+            </div>
+        </div>
+
+    </div>
+    <!-- END AUTH OVERLAY -->
+
+    <div class="app-layout">
+        <!-- Sidebar Navigation -->
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="brand">
+                    <div class="brand-icon">
+                        <i class="fa-solid fa-sparkles"></i>
+                    </div>
+                    <span class="brand-name">XYZ AI</span>
+                </div>
+                <button class="icon-btn close-sidebar-btn" id="close-sidebar-btn" title="Close Sidebar">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <button class="new-chat-btn" id="new-chat-btn">
+                <i class="fa-solid fa-plus"></i>
+                <span>New Chat</span>
+            </button>
+
+            <div class="sidebar-section">
+                <div class="section-title">
+                    <span>CHAT HISTORY</span>
+                </div>
+                <div class="chat-history-list" id="chat-history-list">
+                    <!-- Dynamic chat history items -->
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="user-profile">
+                    <div class="avatar">
+                        <i class="fa-solid fa-cpu"></i>
+                    </div>
+                    <div class="profile-info">
+                        <div class="profile-name">XYZ Intelligence</div>
+                        <div class="profile-status"><span class="status-dot"></span> Active Engine</div>
+                    </div>
+                </div>
+            </div>
+        </aside>
+
+        <!-- Main Chat Area -->
+        <main class="chat-container">
+            <!-- Header Bar -->
+            <header class="top-header">
+                <div class="header-left">
+                    <button class="icon-btn toggle-sidebar-btn" id="toggle-sidebar-btn" title="Toggle Menu">
+                        <i class="fa-solid fa-bars-staggered"></i>
+                    </button>
+                    <div class="chat-title-container">
+                        <h2 class="chat-title" id="chat-title">New Chat</h2>
+                    </div>
+                </div>
+                <div class="header-right">
+                    <div class="pdf-indicator hidden" id="header-pdf-indicator">
+                        <i class="fa-solid fa-file-pdf"></i>
+                        <span id="header-pdf-name">document.pdf</span>
+                    </div>
+                </div>
+            </header>
+
+            <!-- Scrollable Messages Container -->
+            <div class="messages-viewport" id="messages-viewport">
+                <!-- Welcome Screen (State 1: Shown when active thread has no messages) -->
+                <div class="welcome-screen" id="welcome-screen">
+                    <h1 class="welcome-title">Welcome to XYZ</h1>
+                    <p class="welcome-subtitle">How can I help you today?</p>
+                </div>
+
+                <!-- Chat Messages Stream (State 2) -->
+                <div class="messages-list" id="messages-list"></div>
+            </div>
+
+            <!-- Bottom Floating Chatbar Area -->
+            <div class="chatbar-wrapper">
+                <!-- Attached PDF Chip Container -->
+                <div class="pdf-chip-bar hidden" id="pdf-chip-bar">
+                    <div class="pdf-chip">
+                        <div class="pdf-chip-icon">
+                            <i class="fa-solid fa-file-pdf"></i>
+                        </div>
+                        <div class="pdf-chip-info">
+                            <div class="pdf-chip-name" id="pdf-chip-name">document.pdf</div>
+                            <div class="pdf-chip-status" id="pdf-chip-status">PDF ready for context questions</div>
+                        </div>
+                        <button class="pdf-chip-remove" id="pdf-chip-remove" title="Remove PDF">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Modern Animated AI Chat Input Box -->
+                <div class="chatbar-container" id="chatbar-container">
+                    <div class="chatbar-input-wrapper">
+                        <textarea 
+                            id="user-input" 
+                            placeholder="Ask XYZ anything..." 
+                            rows="2"
+                            autocomplete="off"
+                        ></textarea>
+                    </div>
+
+                    <div class="chatbar-action-row">
+                        <button class="chatbar-attach-btn" id="attach-pdf-btn" type="button" title="Attach PDF Document">
+                            <i class="fa-solid fa-paperclip"></i>
+                            <span>Attach PDF</span>
+                        </button>
+                        <input type="file" id="pdf-file-input" accept=".pdf" style="display: none;">
+
+                        <button class="chatbar-send-btn" id="send-btn" type="button" title="Send Message" disabled>
+                            <i class="fa-solid fa-paper-plane"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script src="script.js"></script>
+    <script src="auth.js"></script>
+</body>
+</html>
