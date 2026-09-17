@@ -7,7 +7,6 @@ No passwords are stored in our own database.
 """
 
 import re
-import secrets
 from fastapi import HTTPException
 
 from .supabase_client import get_supabase
@@ -72,7 +71,7 @@ def signup(email: str, password: str) -> dict:
         if "rate limit" in msg:
             raise HTTPException(
                 status_code=429,
-                detail="Email rate limit exceeded by Supabase. Please wait a few minutes before trying again.",
+                detail="Email rate limit exceeded by Supabase.. Please wait a few minutes before trying again.",
             )
         # Extract meaningful message from exception if available
         err_detail = str(exc).strip()
@@ -105,36 +104,6 @@ def signup(email: str, password: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Email existence probe (used by login to give specific error messages)
-# ---------------------------------------------------------------------------
-
-def _email_exists(sb, email: str) -> bool:
-    """
-    Determine whether an email address is already registered by attempting a
-    signup with a random unguessable password.
-
-    - Signup succeeds  → email was NOT registered (returns False)
-    - Signup raises 'already registered' error → email IS registered (returns True)
-
-    Ghost accounts created when the email is new are harmless because Supabase
-    email confirmation is enabled, so they can never be logged into.
-    """
-    try:
-        sb.auth.sign_up({
-            "email": email,
-            "password": secrets.token_urlsafe(32),  # random, unguessable
-        })
-        # Signup succeeded without error → email did not previously exist
-        return False
-    except Exception as exc:
-        msg = str(exc).lower()
-        if any(kw in msg for kw in ["already", "registered", "exists", "taken"]):
-            return True  # email is registered
-        # Unknown Supabase error — treat as "exists" (safe default)
-        return True
-
-
-# ---------------------------------------------------------------------------
 # Login
 # ---------------------------------------------------------------------------
 
@@ -142,7 +111,9 @@ def login(email: str, password: str) -> dict:
     """
     Authenticate with Supabase Auth using email + password.
     Returns access_token, refresh_token and basic user info.
-    Gives a specific error if the email is not registered vs wrong password.
+
+    Error messages are derived entirely from Supabase's own exception —
+    no secondary API call is made.  This avoids triggering email rate limits.
     """
     _validate_email(email)
     if not password:
@@ -153,16 +124,28 @@ def login(email: str, password: str) -> dict:
 
     try:
         resp = sb.auth.sign_in_with_password({"email": email, "password": password})
-    except Exception:
-        # Login failed — find out WHY so we can give a precise error message.
-        if not _email_exists(sb, email):
+    except Exception as exc:
+        # Parse Supabase's own error message — no second API call needed.
+        msg = str(exc).lower()
+        if any(kw in msg for kw in ["invalid login", "invalid credentials", "wrong password"]):
+            raise HTTPException(
+                status_code=401,
+                detail="Incorrect password. Please try again.",
+            )
+        if any(kw in msg for kw in ["user not found", "no user", "not registered", "does not exist"]):
             raise HTTPException(
                 status_code=404,
                 detail="No account found with this email address. Please sign up first.",
             )
+        if "email not confirmed" in msg:
+            raise HTTPException(
+                status_code=403,
+                detail="Please verify your email address before logging in.",
+            )
+        # Generic fallback — covers rate limits, network errors, etc.
         raise HTTPException(
             status_code=401,
-            detail="Incorrect password. Please try again.",
+            detail="Invalid email or password. Please try again.",
         )
 
     if resp.user is None or resp.session is None:

@@ -54,6 +54,24 @@ document.addEventListener('DOMContentLoaded', () => {
         updateSendButtonVisibility();
     }
 
+    // ---------------- Public API for auth.js ----------------
+    // auth.js calls these after login/logout to keep the sidebar in sync.
+    window.chatApp = {
+        fetchChatHistory: fetchChatHistory,
+        startNewChat: startNewChat,
+    };
+
+    // ---------------- Auth Header Helper ----------------
+    function _authHeaders() {
+        // window.authState is defined by auth.js (loaded first in index.html).
+        // Returns { Authorization: 'Bearer <token>' } for signed-in users,
+        // or {} for guests. Works even if auth.js hasn't run yet (safety guard).
+        if (window.authState && typeof window.authState.getHeaders === 'function') {
+            return window.authState.getHeaders();
+        }
+        return {};
+    }
+
     // ---------------- Event Listeners ----------------
     function setupEventListeners() {
         // Sidebar Toggles
@@ -107,7 +125,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // ---------------- Fetch & Render Chat History ----------------
     async function fetchChatHistory() {
         try {
-            const res = await fetch('/api/threads');
+            const res = await fetch('/api/threads', {
+                headers: _authHeaders()
+            });
             if (!res.ok) return;
             const data = await res.json();
             renderChatHistory(data.threads || []);
@@ -157,8 +177,16 @@ document.addEventListener('DOMContentLoaded', () => {
     async function loadThread(threadId) {
         if (isProcessing) return;
         try {
-            const res = await fetch(`/api/threads/${threadId}/messages`);
-            if (!res.ok) return;
+            const res = await fetch(`/api/threads/${threadId}/messages`, {
+                headers: _authHeaders()
+            });
+            if (!res.ok) {
+                if (res.status === 403) {
+                    console.warn('Access denied to thread:', threadId);
+                    return;
+                }
+                return;
+            }
             const data = await res.json();
 
             currentThreadId = threadId;
@@ -206,13 +234,18 @@ document.addEventListener('DOMContentLoaded', () => {
     async function deleteThread(threadId) {
         if (!confirm('Are you sure you want to delete this chat session?')) return;
         try {
-            const res = await fetch(`/api/threads/${threadId}`, { method: 'DELETE' });
+            const res = await fetch(`/api/threads/${threadId}`, {
+                method: 'DELETE',
+                headers: _authHeaders()
+            });
             if (res.ok) {
                 if (threadId === currentThreadId) {
                     startNewChat();
                 } else {
                     fetchChatHistory();
                 }
+            } else if (res.status === 403) {
+                alert('You do not have permission to delete this conversation.');
             }
         } catch (err) {
             console.error('Failed to delete thread:', err);
@@ -242,7 +275,10 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await fetch('/api/chat/stream', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ..._authHeaders()
+                },
                 body: JSON.stringify({
                     message: text,
                     thread_id: currentThreadId
@@ -365,6 +401,7 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const res = await fetch('/api/upload_pdf', {
                 method: 'POST',
+                headers: _authHeaders(),   // Content-Type omitted — FormData sets it with boundary
                 body: formData
             });
 

@@ -287,6 +287,10 @@
             _saveSession(data);
             _hideOverlay();
             _updateSidebarFooter();
+            // Refresh the chat sidebar so the user sees their own threads immediately.
+            if (window.chatApp && typeof window.chatApp.fetchChatHistory === 'function') {
+                window.chatApp.fetchChatHistory();
+            }
         } catch (err) {
             _showError('login-error', err.message || 'Invalid email or password.');
         } finally {
@@ -302,6 +306,10 @@
         _clearSession();
         _updateSidebarFooter();
         if (token) _apiLogout(token); // fire-and-forget
+        // Clear chat UI so the previous user's threads are not visible.
+        if (window.chatApp && typeof window.chatApp.startNewChat === 'function') {
+            window.chatApp.startNewChat();
+        }
         _showOverlay();
         _showView('auth-landing');
     }

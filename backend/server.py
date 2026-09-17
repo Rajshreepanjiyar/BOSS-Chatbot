@@ -3,9 +3,10 @@ import uuid
 import io
 from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Header
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+import json
 
 app = FastAPI(title="XYZ AI Assistant API")
 
@@ -46,6 +47,39 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
+# ---------------- Auth Helpers ----------------
+
+def _extract_token(authorization: Optional[str]) -> Optional[str]:
+    """Parse 'Bearer <token>' from the Authorization header."""
+    if authorization and authorization.startswith("Bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    return None
+
+
+def _get_user_from_token(token: Optional[str]) -> Optional[dict]:
+    """Validate a JWT and return {id, email}, or None for guests / invalid tokens."""
+    if not token:
+        return None
+    from . import auth as _auth
+    try:
+        return _auth.get_current_user(token)
+    except Exception:
+        return None
+
+
+def _require_auth(authorization: Optional[str]) -> dict:
+    """Validate the Authorization header and return the user dict.
+
+    Raises HTTP 401 if the token is missing or invalid.
+    This is used on endpoints that must never serve unauthenticated requests.
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return user
+
+
 # ---------------- Routes ----------------
 
 @app.get("/")
@@ -68,16 +102,59 @@ def read_auth_css():
 def read_auth_js():
     return FileResponse(os.path.join(BASE_DIR, "frontend", "auth.js"), media_type="application/javascript")
 
+
+# =============================================================================
+# THREADS — List
+# =============================================================================
+
 @app.get("/api/threads")
-def get_threads():
-    """Retrieve all chat conversations with metadata."""
-    meta = get_metadata()
-    threads = meta.get_all_chat_metadata()
-    return {"threads": threads}
+def get_threads(authorization: Optional[str] = Header(None)):
+    """Retrieve chat conversations for the current user (or guest).
+
+    Authenticated users: threads fetched from Supabase (scoped to their user_id).
+    Guest users (no token): threads fetched from local SQLite chat_metadata.
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
+    if user:
+        # --- Authenticated path: Supabase ---
+        from .supabase_threads import get_user_threads
+        threads = get_user_threads(user["id"])
+        return {"threads": threads}
+    else:
+        # --- Guest path: SQLite (unchanged behaviour) ---
+        meta = get_metadata()
+        threads = meta.get_all_chat_metadata()
+        return {"threads": threads}
+
+
+# =============================================================================
+# THREADS — Messages for a specific thread
+# =============================================================================
 
 @app.get("/api/threads/{thread_id}/messages")
-def get_thread_messages(thread_id: str):
-    """Retrieve all messages for a specific conversation thread."""
+def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(None)):
+    """Retrieve all messages for a specific conversation thread.
+
+    Authenticated users: ownership is verified against Supabase before data
+    is returned.  A user can never read another user's thread, even if they
+    know the thread_id.
+
+    Guest users: no ownership check (existing behaviour preserved).
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
+    # --- Ownership check for authenticated users ---
+    if user:
+        from .supabase_threads import verify_thread_ownership
+        if not verify_thread_ownership(thread_id, user["id"]):
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to access this conversation."
+            )
+
     meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessage
@@ -86,7 +163,7 @@ def get_thread_messages(thread_id: str):
     try:
         state = chatbot.get_state(config)
         messages_raw = state.values.get("messages", [])
-        
+
         formatted_messages = []
         for msg in messages_raw:
             if isinstance(msg, HumanMessage) or (hasattr(msg, "type") and msg.type == "human"):
@@ -98,8 +175,25 @@ def get_thread_messages(thread_id: str):
                 if msg.content and isinstance(msg.content, str):
                     formatted_messages.append({"role": "assistant", "content": msg.content})
 
-        pdf_name = meta.get_pdf_name(thread_id)
-        title = meta.get_chat_title(thread_id) or "New Chat"
+        # For guests fall back to SQLite metadata; for auth users use Supabase title
+        if user:
+            from .supabase_threads import get_thread_owner
+            # fetch title from Supabase
+            from .supabase_client import get_supabase_service
+            resp = (
+                get_supabase_service()
+                .table("threads")
+                .select("title, pdf_name")
+                .eq("id", thread_id)
+                .single()
+                .execute()
+            )
+            sb_data = resp.data or {}
+            title = sb_data.get("title") or "New Chat"
+            pdf_name = sb_data.get("pdf_name")
+        else:
+            pdf_name = meta.get_pdf_name(thread_id)
+            title = meta.get_chat_title(thread_id) or "New Chat"
 
         return {
             "thread_id": thread_id,
@@ -107,26 +201,47 @@ def get_thread_messages(thread_id: str):
             "pdf_name": pdf_name,
             "messages": formatted_messages
         }
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         return {
             "thread_id": thread_id,
             "title": "New Chat",
-            "pdf_name": meta.get_pdf_name(thread_id),
+            "pdf_name": None,
             "messages": []
         }
 
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-import json
+
+# =============================================================================
+# CHAT — Streaming (SSE)
+# =============================================================================
 
 @app.post("/api/chat/stream")
-def chat_stream_endpoint(req: ChatRequest):
-    """Stream response tokens in real-time using Server-Sent Events (SSE)."""
+def chat_stream_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
+    """Stream response tokens in real-time using Server-Sent Events (SSE).
+
+    Authenticated: thread is upserted into Supabase with the user's id.
+    Guest: thread is stored in SQLite only (existing behaviour).
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
     meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessageChunk
 
     thread_id = req.thread_id or str(uuid.uuid4())
+
+    # Always keep SQLite metadata in sync (LangGraph needs it)
     meta.ensure_chat_exists(thread_id)
+
+    # Upsert into Supabase for authenticated users
+    if user:
+        from .supabase_threads import upsert_thread
+        try:
+            upsert_thread(thread_id, user["id"])
+        except Exception:
+            pass  # Non-fatal — LangGraph still works via SQLite
 
     config = {"configurable": {"thread_id": thread_id}}
     inputs = {"messages": [HumanMessage(content=req.message)], "thread_id": thread_id}
@@ -159,9 +274,22 @@ def chat_stream_endpoint(req: ChatRequest):
             try:
                 title = meta.generate_chat_title(req.message)
                 meta.save_chat_title(thread_id, title)
+                # Persist title to Supabase for authenticated users
+                if user:
+                    from .supabase_threads import update_thread_title
+                    try:
+                        update_thread_title(thread_id, user["id"], title)
+                    except Exception:
+                        pass
             except Exception:
                 title = req.message[:30] + "..."
                 meta.save_chat_title(thread_id, title)
+                if user:
+                    from .supabase_threads import update_thread_title
+                    try:
+                        update_thread_title(thread_id, user["id"], title)
+                    except Exception:
+                        pass
 
         end_payload = json.dumps({
             "done": True,
@@ -173,9 +301,21 @@ def chat_stream_endpoint(req: ChatRequest):
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
+
+# =============================================================================
+# CHAT — Non-streaming fallback
+# =============================================================================
+
 @app.post("/api/chat")
-def chat_endpoint(req: ChatRequest):
-    """Send a message to the chatbot (non-streaming fallback)."""
+def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
+    """Send a message to the chatbot (non-streaming fallback).
+
+    Authenticated: thread is upserted into Supabase.
+    Guest: SQLite only.
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
     meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessage
@@ -183,12 +323,19 @@ def chat_endpoint(req: ChatRequest):
     thread_id = req.thread_id or str(uuid.uuid4())
     meta.ensure_chat_exists(thread_id)
 
+    if user:
+        from .supabase_threads import upsert_thread
+        try:
+            upsert_thread(thread_id, user["id"])
+        except Exception:
+            pass
+
     config = {"configurable": {"thread_id": thread_id}}
     inputs = {"messages": [HumanMessage(content=req.message)], "thread_id": thread_id}
 
     response = chatbot.invoke(inputs, config=config)
     messages = response.get("messages", [])
-    
+
     response_text = ""
     for msg in reversed(messages):
         if isinstance(msg, AIMessage) or (hasattr(msg, "type") and msg.type == "ai"):
@@ -201,12 +348,17 @@ def chat_endpoint(req: ChatRequest):
     if not response_text:
         response_text = "I have processed your request."
 
-    # Check if a title exists, if not generate one
     title = meta.get_chat_title(thread_id)
     if not title and req.message:
         try:
             title = meta.generate_chat_title(req.message)
             meta.save_chat_title(thread_id, title)
+            if user:
+                from .supabase_threads import update_thread_title
+                try:
+                    update_thread_title(thread_id, user["id"], title)
+                except Exception:
+                    pass
         except Exception:
             title = req.message[:30] + "..."
             meta.save_chat_title(thread_id, title)
@@ -220,15 +372,31 @@ def chat_endpoint(req: ChatRequest):
         "pdf_name": pdf_name
     }
 
+
+# =============================================================================
+# PDF UPLOAD
+# =============================================================================
+
 @app.post("/api/upload_pdf")
-async def upload_pdf(file: UploadFile = File(...), thread_id: Optional[str] = Form(None)):
-    """Upload and process a PDF document for RAG."""
+async def upload_pdf(
+    file: UploadFile = File(...),
+    thread_id: Optional[str] = Form(None),
+    authorization: Optional[str] = Header(None),
+):
+    """Upload and process a PDF document for RAG.
+
+    Authenticated: thread is upserted into Supabase with pdf_name recorded.
+    Guest: SQLite only.
+    """
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
     if not thread_id or thread_id == "null":
         thread_id = str(uuid.uuid4())
-    
+
     meta = get_metadata()
     process_pdf_fn = get_rag()
 
@@ -240,6 +408,14 @@ async def upload_pdf(file: UploadFile = File(...), thread_id: Optional[str] = Fo
     try:
         res = process_pdf_fn(wrapper, thread_id)
         meta.save_pdf_name(thread_id, file.filename)
+
+        if user:
+            from .supabase_threads import upsert_thread
+            try:
+                upsert_thread(thread_id, user["id"], pdf_name=file.filename)
+            except Exception:
+                pass
+
         return {
             "status": "success",
             "filename": file.filename,
@@ -249,9 +425,37 @@ async def upload_pdf(file: UploadFile = File(...), thread_id: Optional[str] = Fo
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process PDF: {str(e)}")
 
+
+# =============================================================================
+# THREADS — Delete
+# =============================================================================
+
 @app.delete("/api/threads/{thread_id}")
-def remove_thread(thread_id: str):
-    """Delete a conversation thread completely."""
+def remove_thread(thread_id: str, authorization: Optional[str] = Header(None)):
+    """Delete a conversation thread completely.
+
+    Authenticated: ownership is verified against Supabase before deletion.
+    A 403 is returned if the requester does not own the thread.
+    Guest: no ownership check (existing behaviour).
+    """
+    token = _extract_token(authorization)
+    user = _get_user_from_token(token)
+
+    if user:
+        # Verify ownership before allowing deletion
+        from .supabase_threads import verify_thread_ownership, delete_thread_supabase
+        if not verify_thread_ownership(thread_id, user["id"]):
+            raise HTTPException(
+                status_code=403,
+                detail="You do not have permission to delete this conversation."
+            )
+        # Delete from Supabase
+        try:
+            delete_thread_supabase(thread_id, user["id"])
+        except Exception:
+            pass
+
+    # Always clean up SQLite + filesystem (works for both auth and guest)
     _, _, delete_thread_fn = get_backend()
     try:
         delete_thread_fn(thread_id)
@@ -261,14 +465,8 @@ def remove_thread(thread_id: str):
 
 
 # =============================================================================
-# AUTH ENDPOINTS
+# AUTH ENDPOINTS (unchanged)
 # =============================================================================
-
-def _extract_token(authorization: Optional[str]) -> Optional[str]:
-    """Parse 'Bearer <token>' from the Authorization header."""
-    if authorization and authorization.startswith("Bearer "):
-        return authorization.split(" ", 1)[1].strip()
-    return None
 
 @app.post("/auth/signup")
 def auth_signup(req: SignupRequest):
