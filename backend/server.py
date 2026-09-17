@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import json
 
-app = FastAPI(title="XYZ AI Assistant API")
+app = FastAPI(title="BOSS API")
 
 # Project root is one level above this file (backend/)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -500,5 +500,5 @@ def auth_me(authorization: Optional[str] = Header(None)):
 
 if __name__ == "__main__":
     import uvicorn
-    print("Starting XYZ AI Assistant server...")
+    print("Starting BOSS server...")
     uvicorn.run(app, host="127.0.0.1", port=5000)

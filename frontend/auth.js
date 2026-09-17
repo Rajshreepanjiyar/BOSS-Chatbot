@@ -1,5 +1,5 @@
 /* ==========================================================================
-   XYZ AI Assistant — Authentication Controller
+   BOSS — Authentication Controller
    Manages: auth state, session persistence, UI overlay, sidebar footer.
    Zero changes required in script.js — chatbot works for guests & auth users.
    ========================================================================== */
@@ -10,7 +10,7 @@
     // -----------------------------------------------------------------------
     // Session storage key
     // -----------------------------------------------------------------------
-    const SESSION_KEY = 'xyz_auth_session';
+    const SESSION_KEY = 'boss_auth_session';
 
     // -----------------------------------------------------------------------
     // Internal state

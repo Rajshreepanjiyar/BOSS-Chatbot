@@ -1,5 +1,5 @@
 /* ==========================================================================
-   XYZ AI Assistant - JavaScript Frontend Controller
+   BOSS - JavaScript Frontend Controller
    ========================================================================== */
 
 document.addEventListener('DOMContentLoaded', () => {

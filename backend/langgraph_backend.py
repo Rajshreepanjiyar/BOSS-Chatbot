@@ -41,7 +41,7 @@ def chat_node(state: ChatState):
 
     system = SystemMessage(
         content="""
-        You are XYZ, a friendly and intelligent AI assistant.
+        You are BOSS, a friendly and intelligent AI assistant.
 
         IMPORTANT: You are highly capable. For general knowledge questions
         (recipes, programming, explanations, definitions, math, history,

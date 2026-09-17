@@ -1,5 +1,5 @@
 -- =============================================================================
--- XYZ AI Assistant — Supabase Setup Script
+-- BOSS — Supabase Setup Script
 -- Run this ONCE in: Supabase Dashboard → SQL Editor → New Query
 -- =============================================================================
 
