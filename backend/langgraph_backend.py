@@ -214,10 +214,11 @@ def delete_thread(thread_id: str):
     Fully remove a conversation:
       1. Delete LangGraph checkpoint rows from PostgreSQL
       2. Delete uploaded PDF + FAISS index from disk
-      3. Delete chat metadata row
-    """
-    from .chat_metadata import delete_chat_metadata
 
+    Note: the Supabase ``threads`` row (metadata) is deleted by the
+    caller (``server.py``) via ``delete_thread_supabase()`` before
+    this function is invoked.
+    """
     _, cp = _get_chatbot()
 
     # 1. Remove all checkpoint data for this thread from PostgreSQL
@@ -227,6 +228,3 @@ def delete_thread(thread_id: str):
     thread_folder = os.path.join(UPLOAD_FOLDER, thread_id)
     if os.path.exists(thread_folder):
         shutil.rmtree(thread_folder, ignore_errors=True)
-
-    # 3. Remove metadata
-    delete_chat_metadata(thread_id)

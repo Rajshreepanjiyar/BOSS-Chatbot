@@ -129,11 +129,11 @@ def verify_thread_ownership(thread_id: str, user_id: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Delete a thread from Supabase (SQLite deletion is handled separately)
+# Delete a thread from Supabase PostgreSQL
 # ---------------------------------------------------------------------------
 
 def delete_thread_supabase(thread_id: str, user_id: str) -> None:
-    """Delete the thread row from Supabase, scoped to the owning user."""
+    """Delete the thread row from Supabase PostgreSQL, scoped to the owning user."""
     sb = get_supabase_service()
     sb.table("threads").delete().eq("id", thread_id).eq(
         "user_id", user_id

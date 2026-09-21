@@ -18,10 +18,6 @@ def get_backend():
     from .langgraph_backend import chatbot, retrieve_all_threads, delete_thread
     return chatbot, retrieve_all_threads, delete_thread
 
-def get_metadata():
-    from . import chat_metadata
-    return chat_metadata
-
 def get_rag():
     from .tools.rag import process_pdf
     return process_pdf
@@ -109,24 +105,24 @@ def read_auth_js():
 
 @app.get("/api/threads")
 def get_threads(authorization: Optional[str] = Header(None)):
-    """Retrieve chat conversations for the current user (or guest).
+    """Retrieve chat conversations for the current user.
 
-    Authenticated users: threads fetched from Supabase (scoped to their user_id).
-    Guest users (no token): threads fetched from local SQLite chat_metadata.
+    Authenticated users: threads fetched from Supabase PostgreSQL, scoped to
+    their user_id (enforced by ownership check in supabase_threads.py).
+
+    Unauthenticated requests receive an empty list — all persistent data
+    requires authentication.
     """
     token = _extract_token(authorization)
     user = _get_user_from_token(token)
 
     if user:
-        # --- Authenticated path: Supabase ---
         from .supabase_threads import get_user_threads
         threads = get_user_threads(user["id"])
         return {"threads": threads}
-    else:
-        # --- Guest path: SQLite (unchanged behaviour) ---
-        meta = get_metadata()
-        threads = meta.get_all_chat_metadata()
-        return {"threads": threads}
+
+    # Guest / unauthenticated: no persistent storage, return empty list.
+    return {"threads": []}
 
 
 # =============================================================================
@@ -137,11 +133,11 @@ def get_threads(authorization: Optional[str] = Header(None)):
 def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(None)):
     """Retrieve all messages for a specific conversation thread.
 
-    Authenticated users: ownership is verified against Supabase before data
-    is returned.  A user can never read another user's thread, even if they
-    know the thread_id.
+    Authenticated users: ownership is verified against Supabase PostgreSQL
+    before data is returned.  A user can never read another user's thread,
+    even if they know the thread_id.
 
-    Guest users: no ownership check (existing behaviour preserved).
+    Unauthenticated requests: no ownership check, metadata returned as empty.
     """
     token = _extract_token(authorization)
     user = _get_user_from_token(token)
@@ -155,7 +151,6 @@ def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(No
                 detail="You do not have permission to access this conversation."
             )
 
-    meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessage
 
@@ -175,10 +170,10 @@ def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(No
                 if msg.content and isinstance(msg.content, str):
                     formatted_messages.append({"role": "assistant", "content": msg.content})
 
-        # For guests fall back to SQLite metadata; for auth users use Supabase title
+        # Fetch title and pdf_name from Supabase PostgreSQL for authenticated users
+        title = "New Chat"
+        pdf_name = None
         if user:
-            from .supabase_threads import get_thread_owner
-            # fetch title from Supabase
             from .supabase_client import get_supabase_service
             resp = (
                 get_supabase_service()
@@ -191,9 +186,6 @@ def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(No
             sb_data = resp.data or {}
             title = sb_data.get("title") or "New Chat"
             pdf_name = sb_data.get("pdf_name")
-        else:
-            pdf_name = meta.get_pdf_name(thread_id)
-            title = meta.get_chat_title(thread_id) or "New Chat"
 
         return {
             "thread_id": thread_id,
@@ -220,28 +212,30 @@ def get_thread_messages(thread_id: str, authorization: Optional[str] = Header(No
 def chat_stream_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
     """Stream response tokens in real-time using Server-Sent Events (SSE).
 
-    Authenticated: thread is upserted into Supabase with the user's id.
-    Guest: thread is stored in SQLite only (existing behaviour).
+    Authenticated: thread is upserted into Supabase PostgreSQL with the
+    verified user_id.  Title is generated via Groq and persisted to Supabase.
+
+    Unauthenticated: LangGraph processes the message in-memory but no thread
+    metadata is persisted (no SQLite fallback).
     """
+    from .chat_metadata import generate_chat_title
+    from .supabase_threads import upsert_thread, update_thread_title
+
     token = _extract_token(authorization)
     user = _get_user_from_token(token)
 
-    meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessageChunk
 
     thread_id = req.thread_id or str(uuid.uuid4())
 
-    # Always keep SQLite metadata in sync (LangGraph needs it)
-    meta.ensure_chat_exists(thread_id)
-
-    # Upsert into Supabase for authenticated users
+    # Upsert thread into Supabase for authenticated users.
+    # user_id is always taken from the verified JWT — never from the request.
     if user:
-        from .supabase_threads import upsert_thread
         try:
             upsert_thread(thread_id, user["id"])
         except Exception:
-            pass  # Non-fatal — LangGraph still works via SQLite
+            pass  # Non-fatal — LangGraph checkpoint will still be stored.
 
     config = {"configurable": {"thread_id": thread_id}}
     inputs = {"messages": [HumanMessage(content=req.message)], "thread_id": thread_id}
@@ -268,34 +262,42 @@ def chat_stream_endpoint(req: ChatRequest, authorization: Optional[str] = Header
                     })
                     yield f"data: {payload}\n\n"
 
-        # Generate title after response finishes if title doesn't exist
-        title = meta.get_chat_title(thread_id)
-        if not title and req.message:
+        # Generate title after response finishes (only for authenticated users).
+        # Check whether a title already exists in Supabase to avoid overwriting.
+        title = None
+        pdf_name = None
+        if user:
             try:
-                title = meta.generate_chat_title(req.message)
-                meta.save_chat_title(thread_id, title)
-                # Persist title to Supabase for authenticated users
-                if user:
-                    from .supabase_threads import update_thread_title
-                    try:
-                        update_thread_title(thread_id, user["id"], title)
-                    except Exception:
-                        pass
+                from .supabase_client import get_supabase_service
+                resp = (
+                    get_supabase_service()
+                    .table("threads")
+                    .select("title, pdf_name")
+                    .eq("id", thread_id)
+                    .single()
+                    .execute()
+                )
+                sb_data = resp.data or {}
+                title = sb_data.get("title")
+                pdf_name = sb_data.get("pdf_name")
             except Exception:
-                title = req.message[:30] + "..."
-                meta.save_chat_title(thread_id, title)
-                if user:
-                    from .supabase_threads import update_thread_title
-                    try:
-                        update_thread_title(thread_id, user["id"], title)
-                    except Exception:
-                        pass
+                pass
+
+            if not title and req.message:
+                try:
+                    title = generate_chat_title(req.message)
+                except Exception:
+                    title = req.message[:30].strip()
+                try:
+                    update_thread_title(thread_id, user["id"], title)
+                except Exception:
+                    pass
 
         end_payload = json.dumps({
             "done": True,
             "thread_id": thread_id,
             "title": title or "New Chat",
-            "pdf_name": meta.get_pdf_name(thread_id)
+            "pdf_name": pdf_name
         })
         yield f"data: {end_payload}\n\n"
 
@@ -310,21 +312,21 @@ def chat_stream_endpoint(req: ChatRequest, authorization: Optional[str] = Header
 def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None)):
     """Send a message to the chatbot (non-streaming fallback).
 
-    Authenticated: thread is upserted into Supabase.
-    Guest: SQLite only.
+    Authenticated: thread is upserted into Supabase PostgreSQL.
+    Unauthenticated: LangGraph processes the message but no metadata is stored.
     """
+    from .chat_metadata import generate_chat_title
+    from .supabase_threads import upsert_thread, update_thread_title
+
     token = _extract_token(authorization)
     user = _get_user_from_token(token)
 
-    meta = get_metadata()
     chatbot, _, _ = get_backend()
     from langchain_core.messages import HumanMessage, AIMessage
 
     thread_id = req.thread_id or str(uuid.uuid4())
-    meta.ensure_chat_exists(thread_id)
 
     if user:
-        from .supabase_threads import upsert_thread
         try:
             upsert_thread(thread_id, user["id"])
         except Exception:
@@ -348,22 +350,34 @@ def chat_endpoint(req: ChatRequest, authorization: Optional[str] = Header(None))
     if not response_text:
         response_text = "I have processed your request."
 
-    title = meta.get_chat_title(thread_id)
-    if not title and req.message:
+    title = None
+    pdf_name = None
+    if user:
         try:
-            title = meta.generate_chat_title(req.message)
-            meta.save_chat_title(thread_id, title)
-            if user:
-                from .supabase_threads import update_thread_title
-                try:
-                    update_thread_title(thread_id, user["id"], title)
-                except Exception:
-                    pass
+            from .supabase_client import get_supabase_service
+            resp = (
+                get_supabase_service()
+                .table("threads")
+                .select("title, pdf_name")
+                .eq("id", thread_id)
+                .single()
+                .execute()
+            )
+            sb_data = resp.data or {}
+            title = sb_data.get("title")
+            pdf_name = sb_data.get("pdf_name")
         except Exception:
-            title = req.message[:30] + "..."
-            meta.save_chat_title(thread_id, title)
+            pass
 
-    pdf_name = meta.get_pdf_name(thread_id)
+        if not title and req.message:
+            try:
+                title = generate_chat_title(req.message)
+            except Exception:
+                title = req.message[:30].strip()
+            try:
+                update_thread_title(thread_id, user["id"], title)
+            except Exception:
+                pass
 
     return {
         "thread_id": thread_id,
@@ -385,8 +399,10 @@ async def upload_pdf(
 ):
     """Upload and process a PDF document for RAG.
 
-    Authenticated: thread is upserted into Supabase with pdf_name recorded.
-    Guest: SQLite only.
+    Authenticated: thread is upserted into Supabase PostgreSQL with
+    pdf_name recorded.
+    Unauthenticated: PDF is processed and stored on disk for the session,
+    but no persistent metadata is saved.
     """
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
@@ -397,17 +413,13 @@ async def upload_pdf(
     if not thread_id or thread_id == "null":
         thread_id = str(uuid.uuid4())
 
-    meta = get_metadata()
     process_pdf_fn = get_rag()
-
-    meta.ensure_chat_exists(thread_id)
 
     content_bytes = await file.read()
     wrapper = FileWrapper(content_bytes)
 
     try:
         res = process_pdf_fn(wrapper, thread_id)
-        meta.save_pdf_name(thread_id, file.filename)
 
         if user:
             from .supabase_threads import upsert_thread
@@ -434,9 +446,13 @@ async def upload_pdf(
 def remove_thread(thread_id: str, authorization: Optional[str] = Header(None)):
     """Delete a conversation thread completely.
 
-    Authenticated: ownership is verified against Supabase before deletion.
-    A 403 is returned if the requester does not own the thread.
-    Guest: no ownership check (existing behaviour).
+    Authenticated: ownership is verified against Supabase PostgreSQL before
+    deletion.  A 403 is returned if the requester does not own the thread.
+    The thread row is deleted from Supabase and LangGraph checkpoints are
+    removed from PostgreSQL.
+
+    Unauthenticated: only LangGraph checkpoint cleanup is performed (no
+    Supabase row to delete).
     """
     token = _extract_token(authorization)
     user = _get_user_from_token(token)
@@ -449,13 +465,13 @@ def remove_thread(thread_id: str, authorization: Optional[str] = Header(None)):
                 status_code=403,
                 detail="You do not have permission to delete this conversation."
             )
-        # Delete from Supabase
+        # Delete thread metadata from Supabase PostgreSQL
         try:
             delete_thread_supabase(thread_id, user["id"])
         except Exception:
             pass
 
-    # Always clean up SQLite + filesystem (works for both auth and guest)
+    # Clean up LangGraph checkpoints (PostgreSQL) and uploaded docs on disk
     _, _, delete_thread_fn = get_backend()
     try:
         delete_thread_fn(thread_id)
