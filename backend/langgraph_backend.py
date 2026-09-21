@@ -1,12 +1,11 @@
 from typing import TypedDict, Annotated
-import sqlite3
 import os
+import shutil
 
 from dotenv import load_dotenv
 from langgraph.graph import StateGraph, START, END
 from langchain_core.messages import SystemMessage, BaseMessage
 from langgraph.graph.message import add_messages
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langchain_groq import ChatGroq
 
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -85,49 +84,123 @@ def chat_node(state: ChatState):
 
 tool_node = ToolNode(tools)
 
-# ---------------- SQLite Connection ----------------
-# Use absolute path to chatbot.db at the project root so it resolves
-# correctly regardless of the working directory when uvicorn is started.
-conn = sqlite3.connect(
-    os.path.join(_PROJECT_ROOT, "chatbot.db"),
-    check_same_thread=False
-)
+# ---------------- Lazy PostgreSQL + LangGraph initialisation ----------------
+# The connection and graph are created on first use rather than at import time.
+# This ensures a missing/wrong DATABASE_URL produces a clear error message
+# only when a chat request is made, instead of crashing the entire module
+# during import and hiding the real cause.
 
-# ---------------- Checkpointer ----------------
-checkpointer = SqliteSaver(conn)
-
-# ---------------- Create Graph ----------------
-graph = StateGraph(ChatState)
-
-graph.add_node("chat_node", chat_node)
-graph.add_node("tools", tool_node)
-
-graph.add_edge(START, "chat_node")
-
-graph.add_conditional_edges(
-    "chat_node",
-    tools_condition
-)
-
-graph.add_edge(
-    "tools",
-    "chat_node"
-)
+_pg_conn = None
+_checkpointer = None
+_chatbot = None
 
 
-# ---------------- Compile Graph ----------------
-chatbot = graph.compile(
-    checkpointer=checkpointer
-)
+def _get_chatbot():
+    """Return the compiled LangGraph graph, initialising it on first call."""
+    global _pg_conn, _checkpointer, _chatbot
+
+    if _chatbot is not None:
+        return _chatbot, _checkpointer
+
+    import psycopg
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    database_url = os.getenv("DATABASE_URL", "")
+
+    # Detect unfilled placeholder so the error message is actionable.
+    if not database_url or "<YOUR-DATABASE-PASSWORD>" in database_url:
+        raise RuntimeError(
+            "DATABASE_URL is not configured correctly.\n"
+            "Steps to fix:\n"
+            "  1. Open your Supabase Dashboard → Settings → Database\n"
+            "  2. Click 'Connection string' → choose 'URI' format\n"
+            "  3. Copy the full URI (it contains your real password)\n"
+            "  4. Paste it as DATABASE_URL=... in your .env file\n"
+            "  5. Restart the backend server"
+        )
+
+    # Open a persistent synchronous connection with autocommit so LangGraph
+    # can manage its own transactions internally.
+    _pg_conn = psycopg.connect(
+        database_url,
+        autocommit=True,
+        prepare_threshold=0,
+        row_factory=psycopg.rows.dict_row,
+    )
+
+    _checkpointer = PostgresSaver(_pg_conn)
+
+    # Create LangGraph checkpoint tables on first run (idempotent).
+    _checkpointer.setup()
+
+    # Build and compile the graph.
+    graph = StateGraph(ChatState)
+
+    graph.add_node("chat_node", chat_node)
+    graph.add_node("tools", tool_node)
+
+    graph.add_edge(START, "chat_node")
+
+    graph.add_conditional_edges(
+        "chat_node",
+        tools_condition
+    )
+
+    graph.add_edge("tools", "chat_node")
+
+    _chatbot = graph.compile(checkpointer=_checkpointer)
+
+    return _chatbot, _checkpointer
+
+
+# Public names expected by server.py
+# These resolve lazily on first access.
+
+def _resolve():
+    bot, cp = _get_chatbot()
+    return bot, cp
+
+
+class _LazyGraph:
+    """Proxy that forwards attribute/call access to the real compiled graph."""
+
+    def __getattr__(self, name):
+        bot, _ = _get_chatbot()
+        return getattr(bot, name)
+
+    def __call__(self, *args, **kwargs):
+        bot, _ = _get_chatbot()
+        return bot(*args, **kwargs)
+
+    def invoke(self, *args, **kwargs):
+        bot, _ = _get_chatbot()
+        return bot.invoke(*args, **kwargs)
+
+    def stream(self, *args, **kwargs):
+        bot, _ = _get_chatbot()
+        return bot.stream(*args, **kwargs)
+
+    def get_state(self, *args, **kwargs):
+        bot, _ = _get_chatbot()
+        return bot.get_state(*args, **kwargs)
+
+
+# `chatbot` is the object imported by server.py
+chatbot = _LazyGraph()
+
+# ---------------- Upload folder ----------------
+UPLOAD_FOLDER = os.path.join(_PROJECT_ROOT, "uploaded_docs")
+
 
 # ---------------- Retrieve All Conversations ----------------
 def retrieve_all_threads():
     """
-    Returns a list of all saved thread IDs from the SQLite checkpoint database.
+    Returns a list of all saved thread IDs from the PostgreSQL checkpoint database.
     """
+    _, cp = _get_chatbot()
     all_threads = set()
 
-    for checkpoint in checkpointer.list(None):
+    for checkpoint in cp.list(None):
         thread_id = checkpoint.config["configurable"]["thread_id"]
         all_threads.add(thread_id)
 
@@ -135,32 +208,20 @@ def retrieve_all_threads():
 
 
 # ---------------- Delete a Conversation ----------------
-import shutil
-
-UPLOAD_FOLDER = os.path.join(_PROJECT_ROOT, "uploaded_docs")
-
 
 def delete_thread(thread_id: str):
     """
     Fully remove a conversation:
-      1. Delete LangGraph checkpoint rows from SQLite
+      1. Delete LangGraph checkpoint rows from PostgreSQL
       2. Delete uploaded PDF + FAISS index from disk
       3. Delete chat metadata row
     """
     from .chat_metadata import delete_chat_metadata
 
-    # 1. Remove checkpoint data from all LangGraph tables
-    cursor = conn.cursor()
-    for table in ["checkpoints", "checkpoint_writes",
-                   "checkpoint_blobs", "checkpoint_migrations"]:
-        try:
-            cursor.execute(
-                f"DELETE FROM {table} WHERE thread_id = ?",
-                (thread_id,),
-            )
-        except Exception:
-            pass
-    conn.commit()
+    _, cp = _get_chatbot()
+
+    # 1. Remove all checkpoint data for this thread from PostgreSQL
+    cp.delete_thread(thread_id)
 
     # 2. Remove uploaded docs folder
     thread_folder = os.path.join(UPLOAD_FOLDER, thread_id)

@@ -3,8 +3,11 @@ Chat Metadata Manager
 ---------------------
 SQLite-backed store for chat titles, PDF filenames, and
 creation timestamps. Uses a dedicated `chat_metadata` table
-inside the existing chatbot.db — fully independent of
-LangGraph's checkpoint tables.
+inside chatbot.db.
+
+NOTE: LangGraph conversation checkpoints are stored in PostgreSQL
+(Supabase) via PostgresSaver, NOT in this SQLite database.
+This file only manages lightweight UI metadata (titles, pdf names).
 """
 
 import sqlite3

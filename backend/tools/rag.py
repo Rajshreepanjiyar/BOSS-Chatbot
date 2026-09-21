@@ -18,7 +18,7 @@ load_dotenv()
 
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
-LLM_MODEL = "qwen/qwen3.6-27b"
+LLM_MODEL = "openai/gpt-oss-120b"
 
 BASE_DIR = os.path.dirname(
     os.path.dirname(
