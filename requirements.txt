@@ -182,6 +182,3 @@ wrapt==2.2.2
 xxhash==3.8.1
 yarl==1.24.2
 zstandard==0.25.0
-supabase
-python-dotenv
-requests==2.32.5
