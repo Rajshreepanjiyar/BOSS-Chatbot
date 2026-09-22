@@ -5,9 +5,9 @@
 # =============================================================================
 
 # ── Stage 1: base image ──────────────────────────────────────────────────────
-# slim keeps the image small; bullseye is the current stable Debian release
-# supported by the Python 3.11 slim variant.
-FROM python:3.11-slim-bullseye AS base
+# slim keeps the image small; bookworm is the current stable Debian 12 release.
+# Bullseye (Debian 11) reached EOL in June 2024 — its mirrors return 404 on Render.
+FROM python:3.11-slim-bookworm AS base
 
 # Prevent Python from writing .pyc files and enable unbuffered stdout/stderr
 # so container logs appear in real-time in Render's log viewer.
