@@ -1,0 +1,92 @@
+# =============================================================================
+# .dockerignore — BOSS FastAPI Backend
+# Mirrors .gitignore closely but is tuned specifically for Docker build context.
+# Keeping the build context lean means faster uploads and no accidental secret
+# leakage into the image layer cache.
+# =============================================================================
+
+# ── Secrets — NEVER bake into the image ──────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Python artefacts ─────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+*.pyc
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+
+# ── Virtual environment — use the image's site-packages instead ───────────────
+venv/
+env/
+.venv/
+ENV/
+env.bak/
+venv.bak/
+
+# ── Ephemeral user data — re-created by the container at runtime ──────────────
+uploaded_docs/
+
+# ── Database files ────────────────────────────────────────────────────────────
+*.db
+*.sqlite
+*.sqlite3
+chatbot.db
+
+# ── LangGraph / LangChain local checkpoints ──────────────────────────────────
+langgraph_checkpoints/
+.langchain/
+
+# ── IDE & editor files ────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Git history (not needed in the image) ────────────────────────────────────
+.git/
+.gitignore
+
+# ── Node / JS tooling (not used by the backend) ──────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+.yarn
+
+# ── Test & coverage artefacts ─────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+*.cover
+.tox/
+nosetests.xml
+test-results/
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+.cache/
+*.log
+*.pid
+*.bak
+*.tmp
+*.seed
+*.pid.lock
+
+# ── Supabase SQL scripts (not needed at runtime) ─────────────────────────────
+supabase_setup.sql
+
+# ── Documentation ─────────────────────────────────────────────────────────────
+README.md
