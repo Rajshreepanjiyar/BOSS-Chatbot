@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
 
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
@@ -48,6 +48,9 @@ _embeddings = None
 def get_embeddings():
     """Return a HuggingFace Inference API embeddings client.
 
+    Uses the free legacy Inference API endpoint (api-inference.huggingface.co),
+    NOT the new paid Inference Providers router (router.huggingface.co).
+
     Requires HUGGINGFACEHUB_API_TOKEN in environment variables.
     Get a free token at https://huggingface.co/settings/tokens
     """
@@ -60,9 +63,11 @@ def get_embeddings():
                 "Get a free token at https://huggingface.co/settings/tokens\n"
                 "Then add it to your Render environment variables."
             )
-        _embeddings = HuggingFaceEndpointEmbeddings(
-            model=EMBEDDING_MODEL,
-            huggingfacehub_api_token=hf_token,
+        # HuggingFaceInferenceAPIEmbeddings uses the FREE legacy endpoint:
+        # https://api-inference.huggingface.co  (not the paid router)
+        _embeddings = HuggingFaceInferenceAPIEmbeddings(
+            model_name=EMBEDDING_MODEL,
+            api_key=hf_token,
         )
     return _embeddings
 
