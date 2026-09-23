@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
 
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
@@ -20,6 +20,8 @@ load_dotenv()
 # Configuration
 # -----------------------------
 
+# Uses HuggingFace Inference API (free) instead of loading the model locally.
+# This avoids consuming ~400MB of RAM on the 512MB Render free tier.
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 LLM_MODEL = "openai/gpt-oss-120b"
 
@@ -37,16 +39,31 @@ BASE_DIR = os.path.dirname(
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploaded_docs")
 
 # -----------------------------
-# Embeddings (lazy-loaded)
+# Embeddings (lazy-loaded, API-based — no local model download)
 # -----------------------------
 
 _embeddings = None
 
 
 def get_embeddings():
+    """Return a HuggingFace Inference API embeddings client.
+
+    Requires HUGGINGFACEHUB_API_TOKEN in environment variables.
+    Get a free token at https://huggingface.co/settings/tokens
+    """
     global _embeddings
     if _embeddings is None:
-        _embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
+        hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
+        if not hf_token:
+            raise RuntimeError(
+                "HUGGINGFACEHUB_API_TOKEN is not set.\n"
+                "Get a free token at https://huggingface.co/settings/tokens\n"
+                "Then add it to your Render environment variables."
+            )
+        _embeddings = HuggingFaceEndpointEmbeddings(
+            model=EMBEDDING_MODEL,
+            huggingfacehub_api_token=hf_token,
+        )
     return _embeddings
 
 # -----------------------------
