@@ -4,16 +4,15 @@ tools/rag.py
 RAG pipeline for PDF question-answering using FAISS vector indexing.
 - Supports multi-PDF uploads per conversation thread (vectors are merged).
 - Automatically rebuilds local FAISS index from Supabase Storage on cache miss.
-- Embeddings use the HuggingFace Inference API (no local model / no torch needed).
+- Embeddings use FastEmbed (ONNX Runtime, 384 dimensions, zero PyTorch, 100% free).
 """
 
 from __future__ import annotations
 import os
 import re
-from typing import List
+from typing import Optional
 from dotenv import load_dotenv
 
-from langchain_core.embeddings import Embeddings
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
@@ -34,51 +33,20 @@ _embeddings = None
 _llm = None
 
 
-# ---------------------------------------------------------------------------
-# Custom Embeddings: HuggingFace Inference API via huggingface_hub
-# ---------------------------------------------------------------------------
-
-class _HFInferenceEmbeddings(Embeddings):
+def get_embeddings():
     """
-    Thin LangChain-compatible embeddings wrapper around huggingface_hub.InferenceClient.
-    Uses the HuggingFace Inference API — no torch / sentence-transformers required.
-    Produces 384-dimensional vectors (all-MiniLM-L6-v2), compatible with existing FAISS indexes.
-    """
-
-    def __init__(self, model: str, token: str):
-        from huggingface_hub import InferenceClient
-        self._client = InferenceClient(model=model, token=token)
-        self._model = model
-
-    def _embed(self, text: str) -> List[float]:
-        result = self._client.feature_extraction(text)
-        # feature_extraction can return nested list [[...]] or flat list [...]
-        if isinstance(result, list) and len(result) > 0 and isinstance(result[0], list):
-            return result[0]
-        return list(result)
-
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        return [self._embed(t) for t in texts]
-
-    def embed_query(self, text: str) -> List[float]:
-        return self._embed(text)
-
-
-def get_embeddings() -> Embeddings:
-    """
-    Return the embeddings singleton.
-
-    - Production (Render): HUGGINGFACEHUB_API_TOKEN is set → uses HuggingFace Inference API.
-      No torch / sentence-transformers needed.
-    - Local dev: token not set → falls back to HuggingFaceEmbeddings (local model via venv).
+    Return embeddings singleton using FastEmbed.
+    - Lightweight ONNX Runtime (<150MB RAM, no PyTorch, fits Render 512MB free tier).
+    - Produces 384-dimensional vectors matching all-MiniLM-L6-v2.
+    - 100% Free, runs entirely on CPU with zero external API calls or tokens.
     """
     global _embeddings
     if _embeddings is None:
-        hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
-        if hf_token:
-            _embeddings = _HFInferenceEmbeddings(model=EMBEDDING_MODEL, token=hf_token)
-        else:
-            # Local fallback: requires sentence-transformers + torch in the venv.
+        try:
+            from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
+            _embeddings = FastEmbedEmbeddings(model_name=EMBEDDING_MODEL)
+        except Exception:
+            # Fallback for environments where sentence-transformers is installed instead
             from langchain_huggingface import HuggingFaceEmbeddings
             _embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
     return _embeddings

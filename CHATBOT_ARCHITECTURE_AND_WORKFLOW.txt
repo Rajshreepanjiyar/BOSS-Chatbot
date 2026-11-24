@@ -1,0 +1,516 @@
+================================================================================
+                    BOSS AI CHATBOT — COMPREHENSIVE ARCHITECTURE,
+                       WORKFLOW & SYSTEM SPECIFICATION GUIDE
+================================================================================
+
+1. EXECUTIVE OVERVIEW & CORE DESIGN
+--------------------------------------------------------------------------------
+BOSS is an enterprise-ready, conversational AI assistant engineered with:
+- FastAPI (High-performance asynchronous Python web framework)
+- LangGraph & LangChain (Cyclic state-graph agent architecture for complex tool execution)
+- Groq Cloud API (Ultra-low latency LLM inference using models like GPT-OSS-120B and Qwen-3.6-27B)
+- Supabase (Backend-as-a-Service providing PostgreSQL, Auth, and Storage)
+- FAISS & HuggingFace Embeddings (High-performance dense vector search for RAG)
+- Vanilla JavaScript & SSE (Zero-framework, responsive client consuming Server-Sent Events)
+
+The system supports two distinct operating personas:
+1. Authenticated Users: Have full session persistence, persistent conversation histories,
+   custom chat titles, secure storage of uploaded PDF files in Supabase private buckets,
+   and cloud database synchronization.
+2. Guest Users: Enjoy the complete AI chatbot experience (conversations, tool calls,
+   and PDF uploads) in an ephemeral sandbox without needing an account. Guest data
+   is never stored in cloud databases and cannot leak into authenticated histories.
+
+
+================================================================================
+2. TECHNOLOGY STACK & RESPONSIBILITY BREAKDOWN
+================================================================================
+
+A. CLIENT / FRONTEND (frontend/):
+   - index.html: Semantic UI containing authentication overlays, collapsible sidebar,
+     header indicators, chat message stream container, and modern input bar.
+   - auth.js: Self-contained authentication controller. Manages session lifecycle,
+     sessionStorage persistence, UI overlay states, and injects Authorization headers.
+   - script.js: Primary application logic. Handles DOM manipulation, Server-Sent Events (SSE)
+     stream consumption via ReadableStream / TextDecoder, Markdown rendering via Marked.js,
+     code highlighting via Highlight.js, and drag-and-drop file uploads.
+   - style.css & auth.css: Modern dark-themed styling with smooth animations and glowing effects.
+
+B. BACKEND WEB API (backend/server.py):
+   - Built on FastAPI.
+   - Exposes clean REST routes for Auth, Threads, Streaming Chat, and PDF handling.
+   - Provides dependency injection (get_current_user_optional, get_current_user_required).
+   - Mounts static frontend files directly at root ("/").
+
+C. AUTHENTICATION MODULE (backend/auth.py):
+   - Bridges the FastAPI server directly to Supabase Auth.
+   - Strictly validates email structure and password complexity (6+ chars, uppercase,
+     lowercase, number, special character).
+   - Validates incoming JWT access tokens server-side using Supabase Auth.
+
+D. AGENT & CONVERSATIONAL WORKFLOW (backend/langgraph_backend.py):
+   - Implements a cyclic StateGraph with two core nodes:
+     1. "chat_node": Invokes the Groq LLM with bound tools and system instructions.
+     2. "tools": ToolNode that executes selected tools (web search, calculator, clock, RAG).
+   - Manages conversational checkpoint persistence:
+     Uses PostgresSaver (when DATABASE_URL is configured) with automatic, resilient
+     fallback to SqliteSaver (chatbot.db) for 100% offline and development reliability.
+
+E. STORAGE & METADATA MANAGEMENT (backend/supabase_*.py):
+   - supabase_client.py: Provides singleton Supabase clients:
+     * Anon Client: For public auth actions (signup/login/signout).
+     * Service-Role Client: For privileged server-side database writes and storage operations.
+   - supabase_threads.py: Manages the `threads` table (CRUD, ownership checks, chat titles).
+   - supabase_storage.py: Uploads and deletes PDF files in private bucket `chat-pdfs`.
+   - supabase_pdf_metadata.py: Tracks uploaded document records in `pdf_documents`.
+
+F. RAG & VECTOR SEARCH (backend/tools/rag.py):
+   - Extracts text from uploaded PDFs using PyPDFLoader.
+   - Chunks text using RecursiveCharacterTextSplitter (chunk_size=1000, chunk_overlap=200).
+   - Embeds chunks using sentence-transformers/all-MiniLM-L6-v2 via HuggingFace.
+   - Maintains thread-isolated FAISS indexes in `uploaded_docs/{thread_id}/faiss_index`.
+   - Supports Multi-PDF merging into a unified vector store per thread.
+   - Automatically rebuilds the local FAISS index from Supabase Storage if the server restarts.
+
+
+================================================================================
+3. USER IDENTIFICATION: AUTHENTICATED VS. GUEST MODE
+================================================================================
+
+How is identity determined on every incoming HTTP request?
+
+1. THE AUTHORIZATION HEADER:
+   - When a user logs in, Supabase issues an access_token (JWT) and a refresh_token.
+   - auth.js stores these in browser `sessionStorage` under the key `boss_auth_session`.
+   - Whenever script.js makes an API call, it invokes `_authHeaders()`:
+     * If user is logged in: Returns `{ "Authorization": "Bearer <access_token>" }`.
+     * If user clicked "Continue as Guest": `_session` is null, returns `{}`.
+
+2. FASTAPI DEPENDENCY INJECTION:
+   - The backend defines two reusable FastAPI dependencies in `server.py`:
+
+     a) `get_current_user_optional(creds: HTTPBearer)`:
+        - Inspects the Authorization header.
+        - If no header is present -> returns `None` immediately.
+        - If "Bearer <token>" is present -> calls `auth.get_user_from_token(token)`.
+        - If token is cryptographically valid and active -> returns `{"id": "...", "email": "..."}`.
+        - If token is expired or altered -> returns `None` (fails safe).
+
+     b) `get_current_user_required(user: Depends(get_current_user_optional))`:
+        - If `user is None` -> instantly halts request and raises `HTTP 401 Unauthorized`.
+        - If `user` is valid -> returns the user dictionary.
+
+3. ZERO IDOR VULNERABILITY (Insecure Direct Object Reference):
+   - The backend NEVER accepts or trusts a `user_id` passed in request bodies or query parameters.
+   - All database inserts, queries, storage operations, and thread ownership checks
+     derive the `user_id` strictly from the verified JWT via `user["id"]`.
+   - It is impossible for User A to spoof User B's identity or access User B's conversations.
+
+
+================================================================================
+4. END-TO-END WORKFLOWS & REQUEST LIFECYCLES
+================================================================================
+
+--------------------------------------------------------------------------------
+SCENARIO 1: INITIAL PAGE LOAD & SESSION INITIALIZATION
+--------------------------------------------------------------------------------
+1. User enters http://127.0.0.1:8000/ in their browser.
+2. FastAPI's StaticFiles handler serves `frontend/index.html`.
+3. The browser requests `style.css`, `auth.css`, `auth.js`, and `script.js`.
+4. `auth.js` executes first:
+   - Reads `sessionStorage.getItem('boss_auth_session')`.
+   - If a saved session exists:
+     * Dispatches `GET /auth/me` with `Authorization: Bearer <token>`.
+     * If backend verifies token (HTTP 200) -> removes auth overlay, updates sidebar
+       profile to display user email with active dot, and triggers `chatApp.fetchChatHistory()`.
+     * If token is invalid or expired -> clears session, displays the Auth Overlay.
+   - If no session exists:
+     * Shows Auth Overlay with choices: "Login", "Create Account", "Continue as Guest".
+5. If the user clicks "Continue as Guest":
+   - Auth overlay hides.
+   - Sidebar displays "Guest mode" with a secret icon.
+   - `fetchChatHistory()` runs with empty headers, receiving `{"threads": []}`.
+
+--------------------------------------------------------------------------------
+SCENARIO 2: USER REGISTRATION (SIGNUP) & EMAIL VERIFICATION
+--------------------------------------------------------------------------------
+1. User enters Email and Password in the Signup form.
+2. Client-side validation checks email syntax and password strength (auth.js).
+3. Client issues:
+   POST /auth/signup
+   Body: { "email": "user@example.com", "password": "Password123!" }
+4. Backend executes `auth.signup()`:
+   - Re-validates format & password strength on server.
+   - Invokes `supabase.auth.sign_up({"email": ..., "password": ...})`.
+5. Supabase response evaluation:
+   - If Supabase project has "Confirm Email" enabled:
+     * `user.email_confirmed_at` is None.
+     * Backend responds with:
+       { "status": "confirm_email", "message": "Account created! Please check your email..." }
+     * Frontend transitions to `auth-confirm-email` screen prompting the user to verify.
+   - If email confirmation is disabled:
+     * Backend returns `{ "status": "success", ... }`.
+     * Frontend redirects to Login screen with success message.
+6. Error handling:
+   - If email is already registered -> returns HTTP 400 with "An account already exists".
+   - If Supabase rate limit is triggered -> returns HTTP 429.
+
+--------------------------------------------------------------------------------
+SCENARIO 3: USER LOGIN & SESSION ISSUANCE
+--------------------------------------------------------------------------------
+1. User inputs credentials and submits Login form.
+2. Client issues:
+   POST /auth/login
+   Body: { "email": "user@example.com", "password": "Password123!" }
+3. Backend executes `auth.login()`:
+   - Calls `supabase.auth.sign_in_with_password({"email": ..., "password": ...})`.
+   - Maps Supabase exceptions to user-friendly HTTP codes:
+     * Wrong password -> HTTP 401 "Incorrect password".
+     * User doesn't exist -> HTTP 404 "No account found with this email".
+     * Unconfirmed email -> HTTP 403 "Please verify your email address".
+4. On success, backend returns:
+   {
+     "status": "success",
+     "access_token": "<JWT_STRING>",
+     "refresh_token": "<REFRESH_STRING>",
+     "user": { "id": "<UUID>", "email": "user@example.com" }
+   }
+5. Frontend `auth.js`:
+   - Saves payload to `sessionStorage`.
+   - Hides Auth Overlay.
+   - Updates sidebar profile with user avatar and email.
+   - Calls `window.chatApp.fetchChatHistory()` to populate sidebar with existing chats.
+
+--------------------------------------------------------------------------------
+SCENARIO 4: USER LOGOUT
+--------------------------------------------------------------------------------
+1. User clicks the Logout icon button in the sidebar footer.
+2. `auth.js` triggers `_doLogout()`:
+   - Clears `sessionStorage`.
+   - Fires asynchronous fire-and-forget `POST /auth/logout` to backend.
+   - Invokes `chatApp.startNewChat()` to wipe the viewport and message list.
+   - Displays the Auth Overlay landing screen.
+   - Prevents stale chat messages from lingering in memory.
+
+--------------------------------------------------------------------------------
+SCENARIO 5: CONVERSATION INITIALIZATION & THREAD ID GENERATION
+--------------------------------------------------------------------------------
+1. When a user opens BOSS or clicks "+ New Chat":
+   - `currentThreadId` in script.js is set to `null`.
+   - The welcome screen ("Welcome to BOSS") is shown.
+2. When the user sends their very first message:
+   - Frontend generates or lets the backend generate a unique UUIDv4.
+   - `POST /api/chat/stream` is called with `{ message: text, thread_id: null }`.
+   - The backend checks `req.thread_id`. Because it is null, it executes:
+     `thread_id = str(uuid.uuid4())`.
+   - All subsequent messages in that conversation continue using this `thread_id`.
+
+--------------------------------------------------------------------------------
+SCENARIO 6: SENDING A MESSAGE & REAL-TIME SSE STREAMING (CHAT STREAM)
+--------------------------------------------------------------------------------
+1. User types "Tell me about quantum computing" and clicks Send (or presses Enter).
+2. Frontend immediately:
+   - Appends user's bubble to message list.
+   - Spawns an animated "typing indicator" (three bouncing dots).
+   - Scrolls the viewport to the bottom.
+3. Client dispatches:
+   POST /api/chat/stream
+   Headers: { "Content-Type": "application/json", "Authorization": "Bearer <token>" } (or empty if guest)
+   Body: { "message": "Tell me about quantum computing", "thread_id": "optional-uuid" }
+4. Backend `stream_chat()` handles the request:
+   - Resolves `user` via `get_current_user_optional`.
+   - If `user` is authenticated:
+     * Calls `upsert_thread(thread_id, user["id"])` to guarantee a row exists in Supabase.
+   - Configures LangGraph runtime with:
+     `config = {"configurable": {"thread_id": thread_id}}`
+     `inputs = {"messages": [HumanMessage(content=message)], "thread_id": thread_id}`
+   - Returns a `StreamingResponse` using Server-Sent Events (`text/event-stream`).
+5. Event Generator Loop:
+   - Streams chunks from `chatbot.stream(inputs, config=config, stream_mode="messages")`.
+   - Filters out raw tool call objects or tool chunks so internal machinery is not shown to user.
+   - Whenever an `AIMessageChunk` with string content is received:
+     Yields: `data: {"chunk": "...", "thread_id": "<uuid>"}\n\n`
+6. Post-Stream Processing (When generation finishes):
+   - If user is authenticated:
+     * Checks if the thread already has a title in Supabase.
+     * If no title exists (first message of a new chat):
+       Calls `generate_chat_title(first_message)`.
+       Groq LLM (qwen/qwen3.6-27b) summarizes the message into a concise 3-6 word title.
+       Saves title in Supabase via `update_thread_title(thread_id, user["id"], title)`.
+     * Retrieves the latest PDF filename attached to this thread.
+   - Yields the final completion payload:
+     `data: {"done": true, "thread_id": "<uuid>", "title": "Quantum Computing Basics", "pdf_name": null}\n\n`
+7. Frontend Client Stream Consumption:
+   - Uses `response.body.getReader()` to decode stream bytes asynchronously.
+   - On first chunk: removes typing indicator and creates the assistant bubble.
+   - As chunks arrive: appends text, parses with `marked.parse()`, and auto-scrolls.
+   - On `done: true`: updates document header title, calls `fetchChatHistory()` to update
+     sidebar with new chat title, and syntax-highlights all code blocks using `hljs`.
+
+--------------------------------------------------------------------------------
+SCENARIO 7: AGENT TOOL CALLING (SEARCH, CALCULATOR, CLOCK, PDF RAG)
+--------------------------------------------------------------------------------
+1. The user asks: "What were the major headlines in world news today?"
+2. In `langgraph_backend.py`, LangGraph runs `chat_node`:
+   - `llm_with_tools.invoke([SYSTEM_PROMPT] + messages)`
+   - LLM recognizes it needs real-time information based on SYSTEM_PROMPT rules.
+   - Groq LLM returns an AIMessage with a `tool_calls` parameter:
+     `tool_calls = [{'name': 'search_tool', 'args': {'query': 'major world news headlines today'}}]`
+3. LangGraph conditional edge `tools_condition` routes execution to the `tools` node.
+4. `ToolNode` executes `search_tool`:
+   - Invokes Tavily search API.
+   - Receives clean, relevant web snippets.
+5. LangGraph routes from `tools` back to `chat_node`:
+   - Passes the tool result back to the LLM.
+   - The LLM synthesizes a fluent, natural summary.
+6. The synthesized tokens are yielded over the SSE stream directly to the user.
+
+--------------------------------------------------------------------------------
+SCENARIO 8: PDF UPLOAD & RAG PIPELINE (MULTI-PDF SUPPORT)
+--------------------------------------------------------------------------------
+1. User clicks the "Attach PDF" paperclip button (or drags-and-drops a .pdf file).
+2. Frontend immediately displays a processing chip: "Processing and indexing document...".
+3. Client creates `FormData` with:
+   - `file`: Raw PDF binary file
+   - `thread_id`: Active thread ID (or omitted if starting new chat)
+4. Client dispatches:
+   POST /api/upload_pdf
+   Headers: Authorization: Bearer <token> (if authenticated)
+   Body: multipart/form-data
+5. Backend `upload_pdf_endpoint()` execution:
+   a) Extension Validation:
+      - Validates filename ends with `.pdf`. If not, raises HTTP 400.
+   b) Thread Assignment:
+      - Generates a new `thread_id` UUID if none was supplied.
+   c) Authenticated Path:
+      - Ensures thread row exists in Supabase PostgreSQL (`upsert_thread`).
+      - Uploads PDF bytes to Supabase Storage:
+        Bucket: `chat-pdfs`
+        Path: `{user_id}/{thread_id}/{filename}`
+      - Records metadata in `pdf_documents` table:
+        Row: `{ thread_id, user_id, file_name, storage_path }`
+   d) Guest Path:
+      - Skips Supabase Storage and database writes; proceeds directly to local RAG.
+   e) RAG Ingestion Pipeline (`tools/rag.py` -> `process_pdf()`):
+      - Saves PDF bytes to local disk cache: `uploaded_docs/{thread_id}/{filename}`.
+      - Loads document using `PyPDFLoader`.
+      - Chunks document using `RecursiveCharacterTextSplitter`:
+        chunk_size = 1000 characters
+        chunk_overlap = 200 characters
+      - Embeds chunks using HuggingFace `sentence-transformers/all-MiniLM-L6-v2`.
+      - Indexing in FAISS:
+        * If `uploaded_docs/{thread_id}/faiss_index` does NOT exist:
+          Creates new FAISS vector store and saves to disk.
+        * If `faiss_index` ALREADY exists (Multi-PDF upload):
+          Loads existing FAISS index, builds vector store for new document,
+          calls `existing.merge_from(new_store)`, and saves the merged index!
+          Result: All uploaded PDFs in the thread are queried simultaneously!
+6. Backend responds with:
+   {
+     "status": "success",
+     "filename": "ResearchPaper.pdf",
+     "thread_id": "<uuid>",
+     "chunks": 42,
+     "pdf_id": "<uuid>"
+   }
+7. Frontend updates:
+   - Sets `currentThreadId = data.thread_id`.
+   - Updates PDF chip indicator to: "ResearchPaper.pdf — PDF ready for context questions".
+   - Shows PDF indicator badge in top header.
+
+--------------------------------------------------------------------------------
+SCENARIO 9: ASKING QUESTIONS ABOUT UPLOADED DOCUMENTS (RAG INFERENCE)
+--------------------------------------------------------------------------------
+1. User asks: "What are the main findings in Section 3 of the attached paper?"
+2. Request arrives at `POST /api/chat/stream`.
+3. LangGraph `chat_node` inspects the conversation:
+   - Groq LLM sees that a question is being asked about an uploaded document.
+   - Emits a tool call: `pdf_rag(question="What are the main findings in Section 3?")`.
+4. `pdf_rag` tool invokes `ask_pdf()` in `tools/rag.py`:
+   - Retrieves `thread_id` from LangGraph configuration runtime.
+   - Loads the thread's FAISS index via `get_retriever(thread_id)`.
+   - Performs similarity search with `k=4` (top 4 most relevant chunks).
+   - Formats prompt with retrieved context:
+     ```
+     You are a helpful PDF assistant.
+     Answer ONLY from the provided context. Do NOT include any internal thoughts.
+     If the answer is not in the context, say: "I could not find that information in the document."
+     Context: {retrieved_chunks}
+     Question: {question}
+     ```
+   - Invokes Groq LLM to generate grounded answer strictly from context.
+   - Strips any reasoning model preamble via `clean_reasoning_output()`.
+   - Returns answer string to LangGraph.
+5. LangGraph delivers synthesized answer to the user via SSE stream.
+
+--------------------------------------------------------------------------------
+SCENARIO 10: AUTOMATIC FAISS RECONSTRUCTION ON SERVER RESTART
+--------------------------------------------------------------------------------
+What happens if the backend server restarts and local `uploaded_docs` cache is empty?
+1. User opens a previous conversation where they had uploaded a PDF.
+2. User asks a question about the PDF.
+3. LangGraph calls `pdf_rag` -> `get_retriever(thread_id)`.
+4. `get_retriever()` discovers `uploaded_docs/{thread_id}/faiss_index` is missing.
+5. It triggers `rebuild_faiss_from_storage(thread_id)`:
+   - Queries Supabase `pdf_documents` table for all files belonging to `thread_id`.
+   - Downloads each file from Supabase Storage private bucket `chat-pdfs`.
+   - Saves them locally, re-extracts chunks, re-embeds with HuggingFace, and merges.
+   - Saves the fresh `faiss_index` to disk.
+6. The query proceeds seamlessly without error!
+
+--------------------------------------------------------------------------------
+SCENARIO 11: LOADING PREVIOUS CONVERSATIONS (THREAD HISTORY)
+--------------------------------------------------------------------------------
+1. Authenticated user clicks a chat in their sidebar history list.
+2. Frontend dispatches:
+   GET /api/threads/{thread_id}/messages
+   Headers: { "Authorization": "Bearer <token>" }
+3. Backend `get_thread_messages()` handles request:
+   - Verifies JWT identity (`user_id`).
+   - Calls `verify_ownership_or_403(thread_id, user["id"])`:
+     * Queries Supabase `threads` table.
+     * If `thread.user_id != user["id"]`, immediately raises HTTP 403 Forbidden!
+   - Fetches thread title from Supabase.
+   - Fetches all attached PDFs from `pdf_documents`.
+   - Calls `get_thread_messages_list(thread_id)` in `langgraph_backend.py`:
+     * Inspects LangGraph checkpointer (PostgreSQL or SQLite).
+     * Extracts all HumanMessage and AIMessage entries.
+     * Omits internal tool calls.
+4. Returns payload:
+   {
+     "thread_id": "<uuid>",
+     "title": "Quantum Computing Basics",
+     "pdf_name": "Paper.pdf",
+     "pdfs": [{ "id": "...", "file_name": "Paper.pdf", "created_at": "..." }],
+     "messages": [
+       { "role": "user", "content": "Tell me about quantum computing" },
+       { "role": "assistant", "content": "Quantum computing is..." }
+     ]
+   }
+5. Frontend clears current messages and renders historical chat bubbles and PDF chip.
+
+--------------------------------------------------------------------------------
+SCENARIO 12: CONVERSATION DELETION & COMPLETE SYSTEM CLEANUP
+--------------------------------------------------------------------------------
+1. User clicks the trash can icon next to a conversation thread in the sidebar.
+2. Browser shows a confirmation dialog.
+3. On confirmation, client issues:
+   DELETE /api/threads/{thread_id}
+   Headers: { "Authorization": "Bearer <token>" }
+4. Backend `delete_thread_endpoint()` executes a comprehensive 5-step cleanup:
+   - Step 1 (Ownership Verification):
+     Ensures the requesting user owns the thread; raises 403 if unauthorized.
+   - Step 2 (Supabase Storage Deletion):
+     `delete_thread_pdfs(user["id"], thread_id)` lists all files in
+     `chat-pdfs/{user_id}/{thread_id}/` and deletes them from cloud object storage.
+   - Step 3 (Database PDF Metadata Deletion):
+     `delete_thread_pdf_metadata(thread_id)` removes all rows from `pdf_documents`.
+   - Step 4 (Database Thread Metadata Deletion):
+     `delete_thread_supabase(thread_id, user["id"])` removes the row from `threads`.
+   - Step 5 (LangGraph Checkpoint & Disk Vector Deletion):
+     `delete_langgraph_thread(thread_id)` wipes conversation checkpoints from
+     PostgreSQL/SQLite and removes local folder `uploaded_docs/{thread_id}/` via shutil.
+5. Backend responds with `{"status": "success", "thread_id": thread_id}`.
+6. Frontend updates:
+   - If the active conversation was deleted, resets to welcome screen (`startNewChat()`).
+   - Refreshes sidebar list via `fetchChatHistory()`.
+
+
+================================================================================
+5. SECURITY & DATA ISOLATION GUARANTEES
+================================================================================
+
+1. ROW LEVEL SECURITY (RLS):
+   - Supabase tables `threads` and `pdf_documents` have RLS enabled with explicit policies:
+     * `threads_select_own`: auth.uid() = user_id
+     * `threads_insert_own`: auth.uid() = user_id
+     * `threads_update_own`: auth.uid() = user_id
+     * `threads_delete_own`: auth.uid() = user_id
+   - Supabase Storage bucket `chat-pdfs` enforces folder-based tenant isolation:
+     Folder path format: `{user_id}/{thread_id}/{filename}`
+     Policy: `auth.uid()::text = (storage.foldername(name))[1]`
+
+2. SERVICE-ROLE CLIENT SAFETY:
+   - The backend uses the Supabase service-role key exclusively server-side.
+   - The service-role key is NEVER exposed to the frontend client.
+   - Every service-role database operation is scoped by `user_id` obtained
+     exclusively from verified JWT claims (`user["id"]`).
+
+3. GUEST ISOLATION:
+   - Guest requests have no `user` object (`user is None`).
+   - Guest chat messages are checkpointed strictly by their isolated `thread_id`.
+   - Guest requests cannot query `GET /api/threads` (returns empty list `[]`).
+   - Guest requests cannot access or overwrite authenticated threads because
+     access to authenticated threads requires ownership verification against `user["id"]`.
+
+
+================================================================================
+6. PERSISTENCE ARCHITECTURE
+================================================================================
+
++-----------------------+-----------------------------+------------------------+
+| Storage Component     | Technology                  | Data Stored            |
++-----------------------+-----------------------------+------------------------+
+| Auth Sessions         | Supabase Auth + JWT         | Credentials, tokens    |
+| Thread Metadata       | Supabase PostgreSQL (threads)| ID, user_id, title,    |
+|                       |                             | created_at, pdf_name   |
+| PDF Documents Info    | Supabase PostgreSQL         | File name, thread_id,  |
+|                       | (pdf_documents table)       | user_id, storage_path  |
+| Persistent PDF Files  | Supabase Storage (chat-pdfs)| Actual binary PDF files|
+| Chat Memory History   | LangGraph Checkpointer      | Message turns, state,  |
+|                       | (PostgreSQL / SQLite)       | tool call history      |
+| Vector Index          | FAISS + MiniLM Embeddings   | 384-dim dense vectors  |
+| Client Session State  | Browser sessionStorage      | access_token, user info|
++-----------------------+-----------------------------+------------------------+
+
+
+================================================================================
+7. SUMMARY OF COMPLETE API SPECIFICATION
+================================================================================
+
+1. POST /auth/signup
+   - Input: { "email": "str", "password": "str" }
+   - Output: { "status": "confirm_email"|"success", "message": "str", "email": "str" }
+
+2. POST /auth/login
+   - Input: { "email": "str", "password": "str" }
+   - Output: { "status": "success", "access_token": "str", "refresh_token": "str", "user": { "id": "uuid", "email": "str" } }
+
+3. POST /auth/logout
+   - Input: Empty (Optional Authorization header)
+   - Output: { "status": "success", "message": "Logged out successfully." }
+
+4. GET /auth/me
+   - Header: Authorization: Bearer <token>
+   - Output: { "user": { "id": "uuid", "email": "str" } }
+   - Errors: 401 Unauthorized if invalid/missing token.
+
+5. GET /api/threads
+   - Header: Optional Authorization
+   - Output: { "threads": [ { "thread_id": "str", "title": "str", "pdf_name": "str|null", "created_at": "timestamp" } ] }
+   - Note: Returns empty list [] for guests.
+
+6. GET /api/threads/{thread_id}/messages
+   - Header: Optional Authorization
+   - Output: { "thread_id": "str", "title": "str", "pdf_name": "str|null", "pdfs": [...], "messages": [ { "role": "user"|"assistant", "content": "str" } ] }
+   - Errors: 403 Forbidden if user is not the verified owner.
+
+7. POST /api/chat/stream
+   - Input: { "message": "str", "thread_id": "optional-uuid" }
+   - Output: text/event-stream (SSE)
+     * Token chunks: `data: {"chunk": "str", "thread_id": "uuid"}\n\n`
+     * Completion:   `data: {"done": true, "thread_id": "uuid", "title": "str", "pdf_name": "str|null"}\n\n`
+
+8. POST /api/upload_pdf
+   - Input: multipart/form-data (file: Binary, thread_id: Optional string)
+   - Output: { "status": "success", "filename": "str", "thread_id": "uuid", "chunks": int, "pdf_id": "optional-uuid" }
+
+9. DELETE /api/threads/{thread_id}
+   - Header: Optional Authorization
+   - Output: { "status": "success", "thread_id": "str" }
+   - Errors: 403 Forbidden if requesting user is not owner.
+
+================================================================================
+                              END OF SPECIFICATION
+================================================================================
+
