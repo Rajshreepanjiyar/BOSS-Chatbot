@@ -1,24 +1,50 @@
 """
 supabase_threads.py
 -------------------
-All Supabase `threads` table operations for the ownership/metadata layer.
-
-Design notes:
-  - All writes use the service-role client so RLS is bypassed server-side,
-    but user_id is ALWAYS set from a pre-verified JWT — never from the request.
-  - All reads use the service-role client too (faster, no JWT round-trip for
-    server-side ownership checks).
-  - The anon client is left exclusively for Auth (signup/login/logout).
+Manages conversation thread metadata and ownership in Supabase PostgreSQL:
+- Thread creation, title generation, and updates
+- Thread ownership checks and user-scoped listing
+- Safe thread deletion
 """
 
 from __future__ import annotations
 from typing import Optional
-from .supabase_client import get_supabase_service
+from fastapi import HTTPException
+
+try:
+    from .supabase_client import get_supabase_service
+except (ImportError, ValueError):
+    from supabase_client import get_supabase_service
+
+_title_llm = None
 
 
-# ---------------------------------------------------------------------------
-# Upsert a thread row (insert or update title/pdf_name)
-# ---------------------------------------------------------------------------
+def _get_title_llm():
+    """Lazy initialization of Groq title generation model."""
+    global _title_llm
+    if _title_llm is None:
+        from langchain_groq import ChatGroq
+        _title_llm = ChatGroq(model="qwen/qwen3.6-27b", temperature=0.3)
+    return _title_llm
+
+
+def generate_chat_title(first_message: str) -> str:
+    """Generate a concise 3-6 word title from the user's first prompt using Groq."""
+    if not first_message:
+        return "New Chat"
+    try:
+        llm = _get_title_llm()
+        resp = llm.invoke(
+            "Generate a short chat title (3-6 words, no quotes, no punctuation at end) "
+            f"summarizing this user message:\n\n{first_message[:500]}"
+        )
+        title = resp.content.strip().strip('"').strip("'")
+        if len(title) > 50:
+            title = title[:50].rsplit(" ", 1)[0]
+        return title or first_message[:30].strip()
+    except Exception:
+        return first_message[:30].strip()
+
 
 def upsert_thread(
     thread_id: str,
@@ -26,63 +52,35 @@ def upsert_thread(
     title: Optional[str] = None,
     pdf_name: Optional[str] = None,
 ) -> None:
-    """Insert a thread row, or update title/pdf_name if it already exists.
-
-    The *user_id* must have been extracted from a verified Supabase JWT
-    before calling this function — never pass a value supplied by the client.
-    """
+    """Insert or update thread row. User ID must be extracted from a verified JWT."""
     sb = get_supabase_service()
-    row: dict = {
-        "id": thread_id,
-        "user_id": user_id,
-    }
+    row: dict = {"id": thread_id, "user_id": user_id}
     if title is not None:
         row["title"] = title
     if pdf_name is not None:
         row["pdf_name"] = pdf_name
 
-    # on_conflict: if the row already exists, update title/pdf_name only.
-    # user_id is NOT updated to prevent ownership hijacking.
-    sb.table("threads").upsert(
-        row,
-        on_conflict="id",
-        ignore_duplicates=False,
-    ).execute()
+    sb.table("threads").upsert(row, on_conflict="id", ignore_duplicates=False).execute()
 
-
-# ---------------------------------------------------------------------------
-# Update only the title (e.g., after LLM title generation)
-# ---------------------------------------------------------------------------
 
 def update_thread_title(thread_id: str, user_id: str, title: str) -> None:
-    """Set the title for a thread.  Scoped to the owning user as a safety net."""
+    """Update title for a thread, scoped to owner user_id."""
     sb = get_supabase_service()
-    sb.table("threads").update({"title": title}).eq("id", thread_id).eq(
-        "user_id", user_id
-    ).execute()
+    sb.table("threads").update({"title": title}).eq("id", thread_id).eq("user_id", user_id).execute()
 
 
-# ---------------------------------------------------------------------------
-# Update only the pdf_name
-# ---------------------------------------------------------------------------
+def get_thread_title(thread_id: str) -> Optional[str]:
+    """Retrieve existing thread title from Supabase, or None if not found."""
+    try:
+        sb = get_supabase_service()
+        resp = sb.table("threads").select("title").eq("id", thread_id).single().execute()
+        return (resp.data or {}).get("title")
+    except Exception:
+        return None
 
-def update_thread_pdf(thread_id: str, user_id: str, pdf_name: str) -> None:
-    """Record the PDF filename for a thread."""
-    sb = get_supabase_service()
-    sb.table("threads").update({"pdf_name": pdf_name}).eq("id", thread_id).eq(
-        "user_id", user_id
-    ).execute()
-
-
-# ---------------------------------------------------------------------------
-# List all threads for a user (sidebar)
-# ---------------------------------------------------------------------------
 
 def get_user_threads(user_id: str) -> list[dict]:
-    """Return all thread metadata rows for *user_id*, newest first.
-
-    Returns a list of dicts with keys: id, title, pdf_name, created_at.
-    """
+    """Return all conversation threads for the user, ordered by creation date descending."""
     sb = get_supabase_service()
     resp = (
         sb.table("threads")
@@ -91,50 +89,44 @@ def get_user_threads(user_id: str) -> list[dict]:
         .order("created_at", desc=True)
         .execute()
     )
-    # Rename `id` → `thread_id` so the frontend API contract is unchanged.
-    rows = []
-    for row in (resp.data or []):
-        rows.append({
+    return [
+        {
             "thread_id": row["id"],
-            "title": row.get("title"),
+            "title": row.get("title") or "New Chat",
             "pdf_name": row.get("pdf_name"),
             "created_at": row.get("created_at"),
-        })
-    return rows
+        }
+        for row in (resp.data or [])
+    ]
 
-
-# ---------------------------------------------------------------------------
-# Ownership check — used before returning messages or deleting
-# ---------------------------------------------------------------------------
 
 def get_thread_owner(thread_id: str) -> Optional[str]:
-    """Return the user_id that owns *thread_id*, or None if not found."""
-    sb = get_supabase_service()
-    resp = (
-        sb.table("threads")
-        .select("user_id")
-        .eq("id", thread_id)
-        .single()
-        .execute()
-    )
-    if resp.data:
-        return resp.data.get("user_id")
+    """Fetch user_id owning the given thread, or None if thread does not exist."""
+    try:
+        sb = get_supabase_service()
+        resp = sb.table("threads").select("user_id").eq("id", thread_id).single().execute()
+        if resp.data:
+            return resp.data.get("user_id")
+    except Exception:
+        pass
     return None
 
 
 def verify_thread_ownership(thread_id: str, user_id: str) -> bool:
-    """Return True if *user_id* owns *thread_id*, False otherwise."""
-    owner = get_thread_owner(thread_id)
-    return owner == user_id
+    """Check if thread is owned by the specified user."""
+    return get_thread_owner(thread_id) == user_id
 
 
-# ---------------------------------------------------------------------------
-# Delete a thread from Supabase PostgreSQL
-# ---------------------------------------------------------------------------
+def verify_ownership_or_403(thread_id: str, user_id: str) -> None:
+    """Verify ownership and raise HTTP 403 if user is not the owner."""
+    if not verify_thread_ownership(thread_id, user_id):
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have permission to access this conversation.",
+        )
+
 
 def delete_thread_supabase(thread_id: str, user_id: str) -> None:
-    """Delete the thread row from Supabase PostgreSQL, scoped to the owning user."""
+    """Delete thread row from Supabase scoped to owner user_id."""
     sb = get_supabase_service()
-    sb.table("threads").delete().eq("id", thread_id).eq(
-        "user_id", user_id
-    ).execute()
+    sb.table("threads").delete().eq("id", thread_id).eq("user_id", user_id).execute()

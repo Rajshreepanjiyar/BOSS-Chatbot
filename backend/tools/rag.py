@@ -1,14 +1,22 @@
+"""
+tools/rag.py
+------------
+RAG pipeline for PDF question-answering using FAISS vector indexing.
+- Supports multi-PDF uploads per conversation thread (vectors are merged).
+- Automatically rebuilds local FAISS index from Supabase Storage on cache miss.
+- Embeddings use the HuggingFace Inference API (no local model / no torch needed).
+"""
+
+from __future__ import annotations
 import os
 import re
-import tempfile
-
+from typing import List
 from dotenv import load_dotenv
 
+from langchain_core.embeddings import Embeddings
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import FAISS
-from langchain_community.embeddings import HuggingFaceInferenceAPIEmbeddings
-
 from langchain_groq import ChatGroq
 from langchain_core.prompts import PromptTemplate
 from langchain_core.tools import tool
@@ -16,96 +24,86 @@ from langchain_core.runnables import RunnableConfig
 
 load_dotenv()
 
-# -----------------------------
-# Configuration
-# -----------------------------
-
-# Uses HuggingFace Inference API (free) instead of loading the model locally.
-# This avoids consuming ~400MB of RAM on the 512MB Render free tier.
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 LLM_MODEL = "openai/gpt-oss-120b"
 
-BASE_DIR = os.path.dirname(
-    os.path.dirname(
-        os.path.abspath(__file__)
-    )
-)
-
-# Local cache folder: uploaded_docs/{thread_id}/
-# - PDFs are cached here temporarily for embedding.
-# - The merged FAISS index is stored at uploaded_docs/{thread_id}/faiss_index
-# - This folder is ephemeral — it can be lost on restart and will be rebuilt
-#   automatically from Supabase Storage on the next RAG query.
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploaded_docs")
 
-# -----------------------------
-# Embeddings (lazy-loaded, API-based — no local model download)
-# -----------------------------
-
 _embeddings = None
+_llm = None
 
 
-def get_embeddings():
-    """Return a HuggingFace Inference API embeddings client.
+# ---------------------------------------------------------------------------
+# Custom Embeddings: HuggingFace Inference API via huggingface_hub
+# ---------------------------------------------------------------------------
 
-    Uses the free legacy Inference API endpoint (api-inference.huggingface.co),
-    NOT the new paid Inference Providers router (router.huggingface.co).
+class _HFInferenceEmbeddings(Embeddings):
+    """
+    Thin LangChain-compatible embeddings wrapper around huggingface_hub.InferenceClient.
+    Uses the HuggingFace Inference API — no torch / sentence-transformers required.
+    Produces 384-dimensional vectors (all-MiniLM-L6-v2), compatible with existing FAISS indexes.
+    """
 
-    Requires HUGGINGFACEHUB_API_TOKEN in environment variables.
-    Get a free token at https://huggingface.co/settings/tokens
+    def __init__(self, model: str, token: str):
+        from huggingface_hub import InferenceClient
+        self._client = InferenceClient(model=model, token=token)
+        self._model = model
+
+    def _embed(self, text: str) -> List[float]:
+        result = self._client.feature_extraction(text)
+        # feature_extraction can return nested list [[...]] or flat list [...]
+        if isinstance(result, list) and len(result) > 0 and isinstance(result[0], list):
+            return result[0]
+        return list(result)
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        return [self._embed(t) for t in texts]
+
+    def embed_query(self, text: str) -> List[float]:
+        return self._embed(text)
+
+
+def get_embeddings() -> Embeddings:
+    """
+    Return the embeddings singleton.
+
+    - Production (Render): HUGGINGFACEHUB_API_TOKEN is set → uses HuggingFace Inference API.
+      No torch / sentence-transformers needed.
+    - Local dev: token not set → falls back to HuggingFaceEmbeddings (local model via venv).
     """
     global _embeddings
     if _embeddings is None:
         hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN")
-        if not hf_token:
-            raise RuntimeError(
-                "HUGGINGFACEHUB_API_TOKEN is not set.\n"
-                "Get a free token at https://huggingface.co/settings/tokens\n"
-                "Then add it to your Render environment variables."
-            )
-        # HuggingFaceInferenceAPIEmbeddings uses the FREE legacy endpoint:
-        # https://api-inference.huggingface.co  (not the paid router)
-        _embeddings = HuggingFaceInferenceAPIEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            api_key=hf_token,
-        )
+        if hf_token:
+            _embeddings = _HFInferenceEmbeddings(model=EMBEDDING_MODEL, token=hf_token)
+        else:
+            # Local fallback: requires sentence-transformers + torch in the venv.
+            from langchain_huggingface import HuggingFaceEmbeddings
+            _embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
     return _embeddings
-
-# -----------------------------
-# LLM (lazy-loaded)
-# -----------------------------
-
-_llm = None
 
 
 def get_llm():
+    """Return ChatGroq client singleton for RAG answering."""
     global _llm
     if _llm is None:
         _llm = ChatGroq(model=LLM_MODEL, temperature=0)
     return _llm
 
 
-# -----------------------------
-# PDF Processing
-# -----------------------------
+# ---------------------------------------------------------------------------
+# PDF Processing & Indexing
+# ---------------------------------------------------------------------------
 
 def process_pdf(file_bytes: bytes, thread_id: str, filename: str) -> dict:
     """
-    Process a PDF and merge its chunks into the thread's FAISS index.
-
-    Accepts raw PDF bytes and a filename.  Saves the PDF to the local
-    cache folder, embeds it, and merges the new vectors into the existing
-    FAISS index for this thread (creating one if it does not yet exist).
-
-    This allows multiple PDFs to be added to the same thread — each
-    subsequent upload grows the shared FAISS index.
-
-    Returns: {"status": "success", "chunks": <int>}
+    Save PDF locally, extract text, chunk, embed, and merge into thread's FAISS index.
+    Supports multiple PDFs per thread by merging vector stores.
     """
     thread_folder = os.path.join(UPLOAD_FOLDER, thread_id)
     os.makedirs(thread_folder, exist_ok=True)
 
-    # Save locally (use filename to avoid overwriting other PDFs)
     safe_name = os.path.basename(filename)
     pdf_path = os.path.join(thread_folder, safe_name)
     with open(pdf_path, "wb") as f:
@@ -117,49 +115,36 @@ def process_pdf(file_bytes: bytes, thread_id: str, filename: str) -> dict:
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
     chunks = splitter.split_documents(documents)
 
+    if not chunks:
+        raise ValueError("Could not extract readable text from PDF. Please ensure it is not an image-only scan.")
+
     faiss_path = os.path.join(thread_folder, "faiss_index")
+    embedder = get_embeddings()
 
     if os.path.exists(faiss_path):
-        # Merge into existing FAISS index
-        existing = FAISS.load_local(
-            faiss_path,
-            get_embeddings(),
-            allow_dangerous_deserialization=True,
-        )
-        new_store = FAISS.from_documents(chunks, get_embeddings())
+        existing = FAISS.load_local(faiss_path, embedder, allow_dangerous_deserialization=True)
+        new_store = FAISS.from_documents(chunks, embedder)
         existing.merge_from(new_store)
         existing.save_local(faiss_path)
     else:
-        # Create a fresh FAISS index for this thread
-        vectorstore = FAISS.from_documents(chunks, get_embeddings())
-        vectorstore.save_local(faiss_path)
+        store = FAISS.from_documents(chunks, embedder)
+        store.save_local(faiss_path)
 
     return {"status": "success", "chunks": len(chunks)}
 
 
-# -----------------------------
-# Rebuild FAISS from Supabase Storage
-# -----------------------------
-
 def rebuild_faiss_from_storage(thread_id: str) -> bool:
-    """
-    Download all PDFs for *thread_id* from Supabase Storage and rebuild
-    the local FAISS index.
-
-    Called automatically by ``get_retriever`` when the local index is
-    missing (e.g., after a backend restart).
-
-    Returns True if at least one PDF was processed, False otherwise.
-    """
+    """Download PDFs from Supabase Storage and rebuild local FAISS index on server restart."""
     try:
         from ..supabase_pdf_metadata import get_thread_pdfs
         from ..supabase_storage import download_pdf
-    except ImportError:
-        # Fallback for non-package execution contexts
-        import sys
-        sys.path.insert(0, BASE_DIR)
-        from backend.supabase_pdf_metadata import get_thread_pdfs
-        from backend.supabase_storage import download_pdf
+    except (ImportError, ValueError):
+        try:
+            from backend.supabase_pdf_metadata import get_thread_pdfs
+            from backend.supabase_storage import download_pdf
+        except (ImportError, ValueError):
+            from supabase_pdf_metadata import get_thread_pdfs
+            from supabase_storage import download_pdf
 
     pdfs = get_thread_pdfs(thread_id)
     if not pdfs:
@@ -170,6 +155,7 @@ def rebuild_faiss_from_storage(thread_id: str) -> bool:
     faiss_path = os.path.join(thread_folder, "faiss_index")
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    embedder = get_embeddings()
     merged_store = None
 
     for pdf_row in pdfs:
@@ -181,9 +167,8 @@ def rebuild_faiss_from_storage(thread_id: str) -> bool:
         try:
             file_bytes = download_pdf(storage_path)
         except Exception:
-            continue  # Skip missing/inaccessible files
+            continue
 
-        # Write to a temp file so PyPDFLoader can process it
         safe_name = os.path.basename(file_name)
         local_path = os.path.join(thread_folder, safe_name)
         with open(local_path, "wb") as f:
@@ -193,14 +178,14 @@ def rebuild_faiss_from_storage(thread_id: str) -> bool:
             loader = PyPDFLoader(local_path)
             docs = loader.load()
             chunks = splitter.split_documents(docs)
-            new_store = FAISS.from_documents(chunks, get_embeddings())
+            new_store = FAISS.from_documents(chunks, embedder)
 
             if merged_store is None:
                 merged_store = new_store
             else:
                 merged_store.merge_from(new_store)
         except Exception:
-            continue  # Skip corrupted PDFs
+            continue
 
     if merged_store is not None:
         merged_store.save_local(faiss_path)
@@ -209,120 +194,62 @@ def rebuild_faiss_from_storage(thread_id: str) -> bool:
     return False
 
 
-# -----------------------------
-# Load Retriever
-# -----------------------------
-
 def get_retriever(thread_id: str):
-    """
-    Return a FAISS retriever for *thread_id*.
-
-    Checks for a local FAISS index first.  If missing (e.g., after a
-    backend restart), attempts to rebuild it from Supabase Storage
-    automatically before returning the retriever.
-
-    Returns None if no PDFs have been uploaded for this thread.
-    """
+    """Return FAISS retriever for thread, attempting rebuild from storage if cache is empty."""
     faiss_path = os.path.join(UPLOAD_FOLDER, thread_id, "faiss_index")
 
     if not os.path.exists(faiss_path):
-        # Attempt to rebuild from Supabase Storage
-        rebuilt = rebuild_faiss_from_storage(thread_id)
-        if not rebuilt:
+        if not rebuild_faiss_from_storage(thread_id):
             return None
 
     try:
-        vectorstore = FAISS.load_local(
-            faiss_path,
-            get_embeddings(),
-            allow_dangerous_deserialization=True,
-        )
-        return vectorstore.as_retriever(search_kwargs={"k": 4})
+        store = FAISS.load_local(faiss_path, get_embeddings(), allow_dangerous_deserialization=True)
+        return store.as_retriever(search_kwargs={"k": 4})
     except Exception:
         return None
 
 
-# -----------------------------
-# Ask PDF
-# -----------------------------
+# ---------------------------------------------------------------------------
+# Question Answering & LangGraph Tool
+# ---------------------------------------------------------------------------
 
 def clean_reasoning_output(text: str) -> str:
-    """Removes chain-of-thought / thinking process metadata from LLM output."""
+    """Strip chain-of-thought and thinking tokens from reasoning LLMs."""
     if not isinstance(text, str):
         return text
 
-    # 1. Remove standard <think>...</think> tags
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
 
-    # 2. Handle "Here's a thinking process:" preambles emitted by reasoning models
     if "Here's a thinking process:" in text:
         parts = text.split("Here's a thinking process:")
         after_think = parts[-1]
-
         lines = [line.strip() for line in after_think.splitlines() if line.strip()]
 
         cot_prefixes = (
-            "Analyze User Input",
-            "Role:",
-            "Constraint:",
-            "Context:",
-            "Question:",
-            "Identify Key Information",
-            "The document is clearly",
-            "Formulate Answer",
-            "Must be derived",
-            "Draft:",
-            "Check against",
-            "Refine Answer",
-            "Keep it direct",
-            "Self-Correction",
-            "Output matches",
-            "Proceed",
-            "[Done]",
-            "[Output",
-            "Final Check"
+            "Analyze User Input", "Role:", "Constraint:", "Context:", "Question:",
+            "Identify Key Information", "The document is clearly", "Formulate Answer",
+            "Must be derived", "Draft:", "Check against", "Refine Answer", "Keep it direct",
+            "Self-Correction", "Output matches", "Proceed", "[Done]", "[Output", "Final Check"
         )
-
-        clean_lines = []
-        for line in lines:
-            if any(line.startswith(prefix) for prefix in cot_prefixes):
-                continue
-            if line.startswith('"This document is a resume/CV') and line.endswith('..."'):
-                continue
-            clean_lines.append(line)
-
-        if clean_lines:
-            text = "\n\n".join(clean_lines)
-        else:
-            text = lines[-1] if lines else after_think
+        clean_lines = [l for l in lines if not any(l.startswith(p) for p in cot_prefixes)]
+        text = "\n\n".join(clean_lines) if clean_lines else (lines[-1] if lines else after_think)
 
     return text.strip()
 
 
 def ask_pdf(question: str, thread_id: str) -> str:
+    """Retrieve relevant chunks and generate answer using context."""
     retriever = get_retriever(thread_id)
-
     if retriever is None:
-        return (
-            "No PDF is attached to this "
-            "conversation. Please upload "
-            "a PDF first."
-        )
+        return "No PDF is attached to this conversation. Please upload a PDF first."
 
     docs = retriever.invoke(question)
     context = "\n\n".join(doc.page_content for doc in docs)
 
     prompt = PromptTemplate.from_template(
-        """
-You are a helpful PDF assistant.
-
-Answer ONLY from the provided context.
-Do NOT include any internal thoughts, reasoning steps, or thinking process in your output. Provide ONLY the final answer directly.
-
-If the answer is not available in the context,
-say:
-
-"I could not find that information in the document."
+        """You are a helpful PDF assistant.
+Answer ONLY from the provided context. Do NOT include any internal thoughts or reasoning steps.
+If the answer is not in the context, say: "I could not find that information in the document."
 
 Context:
 {context}
@@ -330,25 +257,15 @@ Context:
 Question:
 {question}
 
-Answer:
-"""
+Answer:"""
     )
+    response = get_llm().invoke(prompt.format(context=context, question=question))
+    raw = getattr(response, "content", str(response))
+    return clean_reasoning_output(raw)
 
-    final_prompt = prompt.format(context=context, question=question)
-    response = get_llm().invoke(final_prompt)
-    raw_content = response.content if hasattr(response, "content") else str(response)
-    return clean_reasoning_output(raw_content)
-
-
-# -----------------------------
-# LangGraph tool
-# -----------------------------
 
 @tool
 def pdf_rag(question: str, config: RunnableConfig) -> str:
-    """
-    Answer questions from the PDF(s) attached to the current chat.
-    Supports multiple PDFs — all uploaded documents are searched together.
-    """
+    """Answer questions from the PDF(s) attached to the current conversation thread."""
     thread_id = config.get("configurable", {}).get("thread_id", "")
     return ask_pdf(question=question, thread_id=thread_id)
